@@ -7,20 +7,14 @@
     "scheme": "connectx",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
-    "assetBundlePatterns": [
-      "**/*"
-    ],
+    "assetBundlePatterns": ["**/*"],
     "ios": {
       "icon": "./assets/icon.png",
       "supportsTablet": false,
-      "bundleIdentifier": "com.ConnectX.app",
+      "bundleIdentifier": "com.connectx.com",
       "infoPlist": {
         "NSMicrophoneUsageDescription": "ConnectX needs microphone access for voice calls and voice verification.",
-        "UIBackgroundModes": [
-          "audio",
-          "voip",
-          "remote-notification"
-        ],
+        "UIBackgroundModes": ["audio", "voip", "remote-notification"],
         "LSApplicationQueriesSchemes": [
           "upi",
           "phonepe",
@@ -45,7 +39,7 @@
       }
     },
     "android": {
-      "package": "com.ConnectX",
+      "package": "com.connectx.com",
       "predictiveBackGestureEnabled": false,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
@@ -82,9 +76,7 @@
       [
         "expo-notifications",
         {
-          "sounds": [
-            "./assets/ringtone.wav"
-          ]
+          "sounds": ["./assets/ringtone.wav"]
         }
       ],
       "expo-audio",
