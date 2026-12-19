@@ -23,28 +23,25 @@ export class AuthService {
   // }
 
   public static async sendOtp(phone: string): Promise<{ debugOtp?: string }> {
-    const rawOtp = "123456";
-
-    console.log("[OTP] sendOtp requested:", {
-      phone,
-      otp: rawOtp,
-      env: env.NODE_ENV,
-      at: new Date().toISOString(),
-    });
+    const isDev = env.NODE_ENV === "development";
+    const rawOtp = isDev
+      ? "123456"
+      : crypto.randomInt(100000, 1000000).toString();
 
     const codeHash = CryptoUtil.sha256(rawOtp);
 
     // Store the hashed OTP using your existing database flow.
-    // Keep the existing OTP expiration and attempt limits.
     await AuthModel.insertOtp(phone, codeHash);
-    console.log("[OTP] OTP saved to DB for phone:", phone);
 
-    // Mock provider logs the OTP to the server logs.
+    // Dispatch via configured SMS provider.
     await SmsService.dispatchOtp(phone, rawOtp);
-    console.log("[OTP] OTP dispatched for phone:", phone, "code:", rawOtp);
 
-    // Do not expose the OTP in the production API response.
-    return env.NODE_ENV === "development" ? { debugOtp: rawOtp } : {};
+    if (isDev) {
+      console.log("[OTP] DEV OTP dispatched:", { phone, otp: rawOtp });
+      return { debugOtp: rawOtp };
+    }
+
+    return {};
   }
 
   /**

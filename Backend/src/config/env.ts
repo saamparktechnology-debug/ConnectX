@@ -46,6 +46,19 @@ const envSchema = z.object({
 
   // CORS
   ALLOWED_ORIGINS: z.string().default("*"),
+
+  // SMS / OTP
+  SMS_PROVIDER: z
+    .enum(["mock", "startmessaging", "msg91", "twilio"])
+    .default("mock"),
+  STARTMESSAGING_API_KEY: z.string().optional(),
+  STARTMESSAGING_TEMPLATE_ID: z.string().optional(),
+  STARTMESSAGING_APP_NAME: z.string().default("ConnectX"),
+  STARTMESSAGING_OTP_EXPIRY_MINUTES: z
+    .string()
+    .default("5")
+    .transform((v) => parseInt(v, 10)),
+  STARTMESSAGING_API_URL: z.string().url().optional(),
 });
 
 const parsed = envSchema.safeParse(process.env);
