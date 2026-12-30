@@ -1,101 +1,203 @@
-import crypto from "crypto";
-import jwt from "jsonwebtoken";
-import { v4 as uuidv4 } from "uuid";
+import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
-import { pool } from "../../config/database.js";
+import { v4 as uuidv4 } from "uuid";
+import { Prisma } from "@prisma/client";
+import { prisma } from "../../config/prisma.js";
 import { env } from "../../config/env.js";
-import { AuthModel } from "../../models/auth.model.js";
-import { UserModel } from "../../models/user.model.js";
-import { AdminModel } from "../../models/admin.model.js";
-import { CryptoUtil } from "../../utils/crypto.util.js";
-import { AppError } from "../../middleware/error.middleware.js";
-import { SmsService } from "../../services/sms.service.js";
+import { AppError } from "../../shared/errors.js";
+import { CryptoUtil } from "../../shared/crypto.js";
+import { SmsService } from "../../shared/sms.js";
+import {
+  signAccessToken,
+  signOnboardingToken,
+  verifyOnboardingToken,
+} from "../../shared/jwt.js";
+import { WalletService } from "../wallet/wallet.service.js";
+import { logger } from "../../shared/logger.js";
+
+const DEV_STATIC_OTP = "123456";
+const OTP_EXPIRY_MINUTES = 5;
+const JOINING_BONUS_INR = 3.0;
+
+function isDevelopmentMode(): boolean {
+  return env.NODE_ENV !== "production";
+}
+
+function generatePublicId(num: number): string {
+  return `CX${String(num).padStart(6, "0")}`;
+}
 
 export class AuthService {
-  // public static async sendOtp(phone: string): Promise<{ debugOtp?: string }> {
-  //   // const rawOtp = crypto.randomInt(100000, 999999).toString();
-  //   const rawOtp = "123456";
-  //   const codeHash = CryptoUtil.sha256(rawOtp);
-  //   const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
-  //   await AuthModel.insertOtp(phone, codeHash);
-  //   await SmsService.dispatchOtp(phone, rawOtp);
-  //   return env.NODE_ENV !== "development" ? { debugOtp: rawOtp } : {};
-  // }
-
-  public static async sendOtp(phone: string): Promise<{ debugOtp?: string }> {
-    const isDev = env.NODE_ENV === "development";
-    const rawOtp = isDev
-      ? "123456"
-      : crypto.randomInt(100000, 1000000).toString();
-
-    const codeHash = CryptoUtil.sha256(rawOtp);
-
-    // Store the hashed OTP using your existing database flow.
-    await AuthModel.insertOtp(phone, codeHash);
-
-    // Dispatch via configured SMS provider.
-    await SmsService.dispatchOtp(phone, rawOtp);
-
-    if (isDev) {
-      console.log("[OTP] DEV OTP dispatched:", { phone, otp: rawOtp });
-      return { debugOtp: rawOtp };
+  static async sendOtp(phone: string) {
+    if (isDevelopmentMode()) {
+      logger.info(
+        { phone },
+        "[Auth][DEV] Skipping SMS dispatch; static OTP 123456 active",
+      );
+      return {
+        message: "Development mode: use static OTP 123456 (SMS not sent).",
+        expiresInSeconds: OTP_EXPIRY_MINUTES * 60,
+        debugOtp: DEV_STATIC_OTP,
+      };
     }
 
-    return {};
-  }
+    const otp = String(crypto.randomInt(100000, 1000000));
+    const codeHash = CryptoUtil.sha256(otp);
+    const expiresAt = new Date(Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000);
 
-  /**
-   * Verifies the OTP.
-   *
-   * Existing user → full session (access + refresh tokens).
-   * New phone → issues a short-lived "onboarding" JWT. The actual user row
-   * is created later via POST /users/onboarding/create with gender, nickname,
-   * birthYear, avatarUrl, etc.
-   */
-  public static async verifyOtp(phone: string, otp: string, deviceId: string) {
-    console.log("[OTP] verifyOtp attempt:", {
-      phone,
-      otp,
-      deviceId,
-      at: new Date().toISOString(),
+    await prisma.otpCode.create({
+      data: {
+        phone,
+        codeHash,
+        expiresAt,
+      },
     });
 
-    const record = await AuthModel.findValidOtp(phone);
-    if (!record) {
-      console.log("[OTP] verifyOtp failed — no active OTP found for:", phone);
-      throw new AppError(400, "OTP_EXPIRED_OR_INVALID", "No active OTP found.");
+    await SmsService.sendOtp(phone, otp);
+
+    return {
+      message: "OTP sent successfully.",
+      expiresInSeconds: OTP_EXPIRY_MINUTES * 60,
+    };
+  }
+
+  static async verifyOtpCode(phone: string, otp: string): Promise<void> {
+    if (isDevelopmentMode()) {
+      if (otp !== DEV_STATIC_OTP) {
+        throw new AppError(
+          400,
+          "INVALID_OTP",
+          "Invalid OTP. In development mode, use static OTP 123456.",
+        );
+      }
+      return;
     }
+
+    const record = await prisma.otpCode.findFirst({
+      where: {
+        phone,
+        consumedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { id: "desc" },
+    });
+
+    if (!record) {
+      throw new AppError(
+        400,
+        "OTP_EXPIRED_OR_INVALID",
+        "No active OTP found for this phone number.",
+      );
+    }
+
     if (record.attempts >= 5) {
-      console.log("[OTP] verifyOtp failed — too many attempts for:", phone);
-      throw new AppError(429, "TOO_MANY_ATTEMPTS", "Max attempts exceeded.");
+      throw new AppError(
+        429,
+        "TOO_MANY_ATTEMPTS",
+        "Maximum OTP verification attempts exceeded. Please request a new code.",
+      );
     }
 
     const computedHash = CryptoUtil.sha256(otp);
-    if (computedHash !== record.code_hash) {
-      await AuthModel.incrementOtpAttempts(record.id);
-      console.log("[OTP] verifyOtp failed — incorrect OTP for:", phone, {
-        enteredOtp: otp,
-        attempts: record.attempts + 1,
+    if (computedHash !== record.codeHash) {
+      await prisma.otpCode.update({
+        where: { id: record.id },
+        data: { attempts: { increment: 1 } },
       });
       throw new AppError(400, "INVALID_OTP", "Incorrect OTP.");
     }
-    await AuthModel.consumeOtp(record.id);
-    console.log("[OTP] verifyOtp success for:", phone);
 
-    const user = await UserModel.findByPhone(phone);
+    await prisma.otpCode.update({
+      where: { id: record.id },
+      data: { consumedAt: new Date() },
+    });
+  }
 
-    // ── New phone — issue onboarding token, do NOT create user yet ──
-    if (!user) {
-      const onboardingToken = jwt.sign(
-        {
-          typ: "onboarding",
-          phone,
-          deviceId,
-        },
-        env.JWT_ACCESS_SECRET,
-        { expiresIn: "30m" },
-      );
+  private static async issueUserSession(
+    user: {
+      id: number;
+      uuid: string;
+      publicId: string | null;
+      phone: string;
+      gender: "male" | "female";
+      nickname: string;
+      avatarUrl: string | null;
+      primaryLanguage: string | null;
+      birthYear: number | null;
+      verificationStatus: string;
+      accountState: string;
+      isOnline: boolean;
+      walletBalance: Prisma.Decimal;
+      onboardingCompletedAt: Date | null;
+      termsAcceptedAt: Date | null;
+      channelsAcknowledgedAt: Date | null;
+      createdAt: Date;
+    },
+    deviceId: string,
+    existingFamilyId?: string,
+  ) {
+    const accessToken = signAccessToken({
+      id: user.id,
+      uuid: user.uuid,
+      role: "user",
+      gender: user.gender,
+    });
 
+    const rawRefresh = CryptoUtil.randomToken(48);
+    const tokenHash = CryptoUtil.sha256(rawRefresh);
+    const familyId = existingFamilyId ?? uuidv4();
+    const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+
+    await prisma.authRefreshToken.create({
+      data: {
+        userId: user.id,
+        tokenHash,
+        familyId,
+        deviceId,
+        expiresAt,
+      },
+    });
+
+    return {
+      onboardingRequired: false,
+      onboardingToken: null,
+      accessToken,
+      refreshToken: rawRefresh,
+      user: {
+        id: user.id,
+        uuid: user.uuid,
+        publicId: user.publicId,
+        phone: user.phone,
+        gender: user.gender,
+        nickname: user.nickname,
+        avatarUrl: user.avatarUrl,
+        primaryLanguage: user.primaryLanguage,
+        birthYear: user.birthYear,
+        verificationStatus: user.verificationStatus,
+        accountState: user.accountState,
+        isOnline: user.isOnline,
+        walletBalance: user.walletBalance.toFixed(2),
+        onboardingCompleted: Boolean(user.onboardingCompletedAt),
+        termsAcceptedAt: user.termsAcceptedAt
+          ? user.termsAcceptedAt.toISOString()
+          : null,
+        channelsAcknowledgedAt: user.channelsAcknowledgedAt
+          ? user.channelsAcknowledgedAt.toISOString()
+          : null,
+        createdAt: user.createdAt ? user.createdAt.toISOString() : null,
+      },
+    };
+  }
+
+  static async verifyOtp(phone: string, otp: string, deviceId = "unknown-device") {
+    await this.verifyOtpCode(phone, otp);
+
+    const existingUser = await prisma.user.findFirst({
+      where: { phone, deletedAt: null },
+    });
+
+    if (!existingUser) {
+      const onboardingToken = signOnboardingToken(phone, deviceId);
       return {
         onboardingRequired: true,
         onboardingToken,
@@ -105,277 +207,336 @@ export class AuthService {
       };
     }
 
-    if (user.account_state === "suspended" || user.account_state === "banned") {
+    if (
+      existingUser.accountState === "suspended" ||
+      existingUser.accountState === "banned"
+    ) {
       throw new AppError(
         403,
-        "ACCOUNT_BLOCKED",
-        `Account is currently ${user.account_state}.`,
+        "ACCOUNT_SUSPENDED",
+        existingUser.suspensionReason || "Your account is suspended.",
       );
     }
 
-    const familyId = uuidv4();
-    const rawRefreshToken = crypto.randomBytes(40).toString("hex");
-    const refreshHash = CryptoUtil.sha256(rawRefreshToken);
-    const refreshExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+    if (existingUser.accountState === "deactivated") {
+      throw new AppError(
+        403,
+        "ACCOUNT_DEACTIVATED",
+        "Your account has been deactivated.",
+      );
+    }
 
-    await AuthModel.insertRefreshToken(pool, {
-      userId: user.id,
-      tokenHash: refreshHash,
-      familyId,
-      deviceId,
-      expiresAt: refreshExpiresAt,
+    await prisma.user.update({
+      where: { id: existingUser.id },
+      data: { lastSeenAt: new Date() },
     });
 
-    const accessToken = jwt.sign(
-      {
-        id: user.id,
-        uuid: user.uuid,
-        phone: user.phone,
-        gender: user.gender,
-        role: "user",
-      },
-      env.JWT_ACCESS_SECRET,
-      { expiresIn: "15m" },
-    );
-
-    return {
-      onboardingRequired: false,
-      onboardingToken: null,
-      accessToken,
-      refreshToken: rawRefreshToken,
-      user: {
-        id: user.id,
-        uuid: user.uuid,
-        publicId: user.public_id,
-        phone: user.phone,
-        gender: user.gender,
-        nickname: user.nickname,
-        avatarUrl: user.avatar_url,
-        verificationStatus: user.verification_status,
-        walletBalance: user.wallet_balance,
-        isOnline: Boolean(user.is_online),
-        onboardingCompleted: Boolean(user.onboarding_completed_at),
-        primaryLanguage: user.primary_language,
-        birthYear: user.birth_year,
-        termsAcceptedAt: user.terms_accepted_at,
-        channelsAcknowledgedAt: user.channels_acknowledged_at,
-      },
-    };
+    return this.issueUserSession(existingUser, deviceId);
   }
 
-  /**
-   * Creates the user row after the OTP was verified (onboarding token flow).
-   * Called from POST /users/onboarding/create.
-   */
-  public static async completeSignup(
+  static async completeSignup(
     onboardingToken: string,
-    data: {
+    profile: {
       gender: "male" | "female";
       nickname: string;
       birthYear?: number | null;
       avatarUrl?: string | null;
     },
   ) {
-    let payload: any;
+    let payload: { phone: string; deviceId: string; purpose: "onboarding" };
     try {
-      payload = jwt.verify(onboardingToken, env.JWT_ACCESS_SECRET);
+      payload = verifyOnboardingToken(onboardingToken);
     } catch {
       throw new AppError(
         401,
-        "ONBOARDING_TOKEN_INVALID",
-        "Signup session expired. Please start over.",
-      );
-    }
-    if (payload.typ !== "onboarding") {
-      throw new AppError(
-        401,
-        "ONBOARDING_TOKEN_INVALID",
-        "Invalid onboarding token.",
+        "INVALID_ONBOARDING_TOKEN",
+        "Onboarding session expired. Please verify your phone again.",
       );
     }
 
-    const phone: string = payload.phone;
-    const deviceId: string = payload.deviceId ?? "unknown";
-
-    const existing = await UserModel.findByPhone(phone);
+    const existing = await prisma.user.findFirst({
+      where: { phone: payload.phone, deletedAt: null },
+    });
     if (existing) {
-      throw new AppError(
-        409,
-        "USER_ALREADY_EXISTS",
-        "This phone is already registered.",
-      );
+      return this.issueUserSession(existing, payload.deviceId);
     }
 
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
+    const createdUser = await prisma.$transaction(async (tx) => {
+      const seq = await tx.userIdSequence.upsert({
+        where: { id: 1 },
+        update: { nextNumber: { increment: 1 } },
+        create: { id: 1, nextNumber: 2 },
+      });
 
+      // If newly created with nextNumber=2, the allocated number is 1;
+      // if incremented, nextNumber is the new value so allocated is nextNumber - 1
+      const allocatedNumber = Math.max(1, seq.nextNumber - 1);
+      const publicId = generatePublicId(allocatedNumber);
       const userUuid = uuidv4();
-      const insertId = await UserModel.create(conn, {
-        uuid: userUuid,
-        phone,
-        gender: data.gender,
-        nickname: data.nickname,
-        birthYear: data.birthYear ?? null,
-        avatarUrl: data.avatarUrl ?? null,
+
+      const user = await tx.user.create({
+        data: {
+          uuid: userUuid,
+          publicId,
+          phone: payload.phone,
+          gender: profile.gender,
+          nickname: profile.nickname.trim(),
+          birthYear: profile.birthYear ?? null,
+          avatarUrl: profile.avatarUrl ?? null,
+          verificationStatus: profile.gender === "male" ? "approved" : "unverified",
+          accountState: "active",
+          walletBalance: new Prisma.Decimal("0.00"),
+          lastSeenAt: new Date(),
+        },
       });
 
-      await conn.commit();
+      // Credit ₹3.00 Joining Bonus atomically via ledger (male users only)
+      if (profile.gender === "male") {
+        await WalletService.mutateBalance(tx, {
+          userId: user.id,
+          type: "promotion",
+          direction: "credit",
+          amount: JOINING_BONUS_INR,
+          referenceType: "promotion",
+          referenceId: user.id,
+          idempotencyKey: `joining_bonus:user:${user.id}`,
+          metadata: {
+            reason: "joining_bonus",
+            amount: JOINING_BONUS_INR.toFixed(2),
+          },
+        });
+      }
 
-      const user = await UserModel.findById(insertId);
-      if (!user)
-        throw new AppError(500, "USER_CREATE_FAILED", "Failed to create user.");
-
-      const familyId = uuidv4();
-      const rawRefreshToken = crypto.randomBytes(40).toString("hex");
-      const refreshHash = CryptoUtil.sha256(rawRefreshToken);
-      const refreshExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-
-      await AuthModel.insertRefreshToken(pool, {
-        userId: user.id,
-        tokenHash: refreshHash,
-        familyId,
-        deviceId,
-        expiresAt: refreshExpiresAt,
+      const refreshed = await tx.user.findUniqueOrThrow({
+        where: { id: user.id },
       });
+      return refreshed;
+    });
 
-      const accessToken = jwt.sign(
-        {
-          id: user.id,
-          uuid: user.uuid,
-          phone: user.phone,
-          gender: user.gender,
-          role: "user",
-        },
-        env.JWT_ACCESS_SECRET,
-        { expiresIn: "15m" },
-      );
-
-      return {
-        accessToken,
-        refreshToken: rawRefreshToken,
-        user: {
-          id: user.id,
-          uuid: user.uuid,
-          publicId: user.public_id,
-          phone: user.phone,
-          gender: user.gender,
-          nickname: user.nickname,
-          avatarUrl: user.avatar_url,
-          verificationStatus: user.verification_status,
-          walletBalance: user.wallet_balance,
-          isOnline: Boolean(user.is_online),
-          onboardingCompleted: Boolean(user.onboarding_completed_at),
-          primaryLanguage: user.primary_language,
-          birthYear: user.birth_year,
-          termsAcceptedAt: user.terms_accepted_at,
-          channelsAcknowledgedAt: user.channels_acknowledged_at,
-        },
-      };
-    } catch (err) {
-      await conn.rollback();
-      throw err;
-    } finally {
-      conn.release();
-    }
+    return this.issueUserSession(createdUser, payload.deviceId);
   }
 
-  public static async refreshAccessToken(rawRefreshToken: string) {
+  static async refreshAccessToken(rawRefreshToken: string) {
+    if (!rawRefreshToken) {
+      throw new AppError(400, "MISSING_REFRESH_TOKEN", "Refresh token required.");
+    }
+
     const tokenHash = CryptoUtil.sha256(rawRefreshToken);
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      const tokenRecord = await AuthModel.lockRefreshTokenByHash(
-        conn,
-        tokenHash,
-      );
-      if (!tokenRecord) {
-        throw new AppError(
-          401,
-          "INVALID_REFRESH_TOKEN",
-          "Refresh token not recognized.",
-        );
-      }
-      if (tokenRecord.revoked_at !== null) {
-        await AuthModel.revokeFamily(conn, tokenRecord.family_id);
-        await conn.commit();
-        throw new AppError(
-          401,
-          "TOKEN_REUSE_DETECTED",
-          "Token replayed. Family revoked.",
-        );
-      }
-      if (new Date(tokenRecord.expires_at).getTime() <= Date.now()) {
-        throw new AppError(401, "REFRESH_EXPIRED", "Refresh token expired.");
-      }
+    const existing = await prisma.authRefreshToken.findUnique({
+      where: { tokenHash },
+      include: { user: true },
+    });
 
-      await AuthModel.revokeToken(conn, tokenRecord.id);
-
-      const nextRawRefresh = crypto.randomBytes(40).toString("hex");
-      const nextHash = CryptoUtil.sha256(nextRawRefresh);
-      const nextExpiry = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-
-      await AuthModel.insertRefreshToken(pool, {
-        userId: tokenRecord.user_id,
-        tokenHash: nextHash,
-        familyId: tokenRecord.family_id,
-        deviceId: tokenRecord.device_id,
-        expiresAt: nextExpiry,
-      });
-
-      const user = await UserModel.findById(tokenRecord.user_id);
-      if (!user || user.account_state !== "active") {
-        throw new AppError(403, "USER_INACTIVE", "User account unavailable.");
-      }
-
-      const accessToken = jwt.sign(
-        {
-          id: user.id,
-          uuid: user.uuid,
-          phone: user.phone,
-          gender: user.gender,
-          role: "user",
-        },
-        env.JWT_ACCESS_SECRET,
-        { expiresIn: "15m" },
-      );
-
-      await conn.commit();
-      return { accessToken, refreshToken: nextRawRefresh };
-    } catch (err) {
-      await conn.rollback();
-      throw err;
-    } finally {
-      conn.release();
+    if (!existing) {
+      throw new AppError(401, "INVALID_REFRESH_TOKEN", "Invalid refresh token.");
     }
+
+    if (existing.revokedAt) {
+      // Token reuse detected — revoke entire family
+      await prisma.authRefreshToken.updateMany({
+        where: { familyId: existing.familyId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      throw new AppError(
+        401,
+        "REFRESH_TOKEN_REUSED",
+        "Session invalidated due to token reuse. Please log in again.",
+      );
+    }
+
+    if (existing.expiresAt <= new Date()) {
+      throw new AppError(401, "REFRESH_TOKEN_EXPIRED", "Refresh token expired.");
+    }
+
+    if (
+      existing.user.deletedAt ||
+      existing.user.accountState === "suspended" ||
+      existing.user.accountState === "banned" ||
+      existing.user.accountState === "deactivated"
+    ) {
+      throw new AppError(403, "ACCOUNT_INACTIVE", "Account is not active.");
+    }
+
+    await prisma.authRefreshToken.update({
+      where: { id: existing.id },
+      data: { revokedAt: new Date() },
+    });
+
+    return this.issueUserSession(
+      existing.user,
+      existing.deviceId,
+      existing.familyId,
+    );
   }
 
-  public static async adminLogin(email: string, passwordPlain: string) {
-    const admin = await AdminModel.findByEmail(email);
-    if (!admin || !admin.is_active) {
-      throw new AppError(
-        401,
-        "INVALID_CREDENTIALS",
-        "Email or password incorrect.",
-      );
+  static async logout(rawRefreshToken?: string) {
+    if (rawRefreshToken) {
+      const hash = CryptoUtil.sha256(rawRefreshToken);
+      await prisma.authRefreshToken.updateMany({
+        where: { tokenHash: hash, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
     }
-    const isValid = await bcrypt.compare(passwordPlain, admin.password_hash);
-    if (!isValid) {
-      throw new AppError(
-        401,
-        "INVALID_CREDENTIALS",
-        "Email or password incorrect.",
-      );
+    return { ok: true };
+  }
+
+  static async adminLogin(email: string, password: string) {
+    const normalizedEmail = email.trim().toLowerCase();
+    const admin = await prisma.admin.findUnique({
+      where: { email: normalizedEmail },
+    });
+
+    if (!admin || !admin.isActive) {
+      throw new AppError(401, "INVALID_CREDENTIALS", "Invalid email or password.");
     }
-    await AdminModel.updateLastLogin(admin.id);
-    const accessToken = jwt.sign(
-      { id: admin.id, uuid: admin.uuid, email: admin.email, role: "admin" },
-      env.JWT_ACCESS_SECRET,
-      { expiresIn: "4h" },
-    );
+
+    const valid = await bcrypt.compare(password, admin.passwordHash);
+    if (!valid) {
+      throw new AppError(401, "INVALID_CREDENTIALS", "Invalid email or password.");
+    }
+
+    await prisma.admin.update({
+      where: { id: admin.id },
+      data: { lastLoginAt: new Date() },
+    });
+
+    const accessToken = signAccessToken({
+      id: admin.id,
+      uuid: admin.uuid,
+      role: "admin",
+      adminRole: admin.role,
+    });
+
+    const rawRefresh = CryptoUtil.randomToken(48);
+    await prisma.adminRefreshToken.create({
+      data: {
+        adminId: admin.id,
+        tokenHash: CryptoUtil.sha256(rawRefresh),
+        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      },
+    });
+
     return {
       accessToken,
-      admin: { uuid: admin.uuid, email: admin.email, role: admin.role },
+      refreshToken: rawRefresh,
+      admin: {
+        id: admin.id,
+        uuid: admin.uuid,
+        email: admin.email,
+        role: admin.role,
+      },
     };
+  }
+
+  static async requestAdminPasswordReset(email: string) {
+    const normalizedEmail = email.trim().toLowerCase();
+    const admin = await prisma.admin.findUnique({
+      where: { email: normalizedEmail },
+    });
+
+    if (!admin || !admin.isActive) {
+      return { message: "If an account exists, a reset token has been generated." };
+    }
+
+    const rawToken = CryptoUtil.randomToken(24);
+    const tokenHash = CryptoUtil.sha256(rawToken);
+    const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+
+    await prisma.adminPasswordReset.create({
+      data: {
+        adminId: admin.id,
+        tokenHash,
+        expiresAt,
+      },
+    });
+
+    logger.info({ email: normalizedEmail }, "[AdminAuth] Password reset generated");
+    return {
+      message: "Password reset token generated.",
+      ...(isDevelopmentMode() ? { debugResetToken: rawToken } : {}),
+    };
+  }
+
+  static async resetAdminPassword(
+    email: string,
+    token: string,
+    newPassword: string,
+  ) {
+    if (!newPassword || newPassword.length < 8) {
+      throw new AppError(
+        400,
+        "WEAK_PASSWORD",
+        "New password must be at least 8 characters.",
+      );
+    }
+
+    const admin = await prisma.admin.findUnique({
+      where: { email: email.trim().toLowerCase() },
+    });
+    if (!admin) {
+      throw new AppError(400, "INVALID_RESET", "Invalid email or reset token.");
+    }
+
+    const tokenHash = CryptoUtil.sha256(token);
+    const record = await prisma.adminPasswordReset.findFirst({
+      where: {
+        adminId: admin.id,
+        tokenHash,
+        consumedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { id: "desc" },
+    });
+
+    if (!record) {
+      throw new AppError(400, "INVALID_RESET", "Invalid or expired reset token.");
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+
+    await prisma.$transaction([
+      prisma.admin.update({
+        where: { id: admin.id },
+        data: { passwordHash },
+      }),
+      prisma.adminPasswordReset.update({
+        where: { id: record.id },
+        data: { consumedAt: new Date() },
+      }),
+      prisma.adminRefreshToken.updateMany({
+        where: { adminId: admin.id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      }),
+    ]);
+  }
+
+  static async changeAdminPassword(
+    adminId: number,
+    oldPassword: string,
+    newPassword: string,
+  ) {
+    if (!newPassword || newPassword.length < 8) {
+      throw new AppError(
+        400,
+        "WEAK_PASSWORD",
+        "New password must be at least 8 characters.",
+      );
+    }
+
+    const admin = await prisma.admin.findUnique({ where: { id: adminId } });
+    if (!admin) {
+      throw new AppError(404, "ADMIN_NOT_FOUND", "Admin not found.");
+    }
+
+    const valid = await bcrypt.compare(oldPassword, admin.passwordHash);
+    if (!valid) {
+      throw new AppError(400, "INVALID_PASSWORD", "Current password is incorrect.");
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    await prisma.admin.update({
+      where: { id: adminId },
+      data: { passwordHash },
+    });
   }
 }

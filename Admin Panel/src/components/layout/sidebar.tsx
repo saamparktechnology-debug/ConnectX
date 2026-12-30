@@ -18,7 +18,9 @@ import {
   LogOut,
   BookOpen,
   Gift,
+  Percent,
   ShieldAlert,
+  Image as ImageIcon,
 } from "lucide-react";
 import { useLayoutStore } from "@/stores/layout.store";
 import { cn } from "@/lib/utils";
@@ -30,6 +32,8 @@ export const NAV_ITEMS = [
   { label: "Prize Targets", href: "/targets", icon: Trophy },
   { label: "Financial Ledger", href: "/ledger", icon: BookOpen },
   { label: "PayU Recharges", href: "/recharges", icon: CreditCard },
+  { label: "Recharge Tiers", href: "/recharge-tiers", icon: Percent },
+  { label: "Preset Avatars", href: "/preset-avatars", icon: ImageIcon },
   { label: "Call Sessions", href: "/calls", icon: PhoneCall },
   { label: "Voice KYC", href: "/verification", icon: ShieldCheck },
   { label: "UPI Withdrawals", href: "/withdrawals", icon: Banknote },

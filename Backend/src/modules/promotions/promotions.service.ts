@@ -1,66 +1,55 @@
-// src/modules/promotions/promotions.service.ts
-import { PoolConnection } from "mysql2/promise";
-import { v4 as uuidv4 } from "uuid";
-import { WalletModel } from "../../models/wallet.model.js";
-import { UserModel } from "../../models/user.model.js";
+import type { Prisma } from "@prisma/client";
+import { WalletService } from "../wallet/wallet.service.js";
 
 export class PromotionsService {
-  /**
-   * Evaluates active promotions on onboarding completion and credits wallet idempotently.
-   */
-  public static async evaluateOnboardingPromotions(
-    conn: PoolConnection,
+  static async evaluateOnboardingPromotions(
+    tx: Prisma.TransactionClient,
     userId: number,
-    gender: "male" | "female",
+    gender?: string,
   ): Promise<void> {
-    // 1. Find active promotions matching user gender
-    const [promotions]: any = await conn.execute(
-      `SELECT * FROM wallet_promotions 
-       WHERE is_active = TRUE 
-         AND target_gender IN (?, 'all')
-         AND starts_at <= CURRENT_TIMESTAMP(3) 
-         AND ends_at > CURRENT_TIMESTAMP(3)`,
-      [gender],
-    );
+    const now = new Date();
+    const activePromos = await tx.walletPromotion.findMany({
+      where: {
+        type: "onboarding",
+        isActive: true,
+        startsAt: { lte: now },
+        endsAt: { gte: now },
+        OR: [{ targetGender: "all" }, ...(gender ? [{ targetGender: gender }] : [])],
+      },
+    });
 
-    for (const promo of promotions) {
-      // 2. Check if already granted
-      const [grants]: any = await conn.execute(
-        `SELECT promotion_id FROM wallet_promotion_grants WHERE promotion_id = ? AND user_id = ?`,
-        [promo.id, userId],
-      );
+    for (const promo of activePromos) {
+      const existingGrant = await tx.walletPromotionGrant.findUnique({
+        where: {
+          promotionId_userId: {
+            promotionId: promo.id,
+            userId,
+          },
+        },
+      });
+      if (existingGrant) continue;
 
-      if (grants.length > 0) continue; // Already granted
-
-      const promoAmount = parseFloat(promo.amount);
-      const user = await UserModel.lockById(conn, userId);
-      const curBal = parseFloat(user!.wallet_balance);
-      const nextBal = Math.round((curBal + promoAmount) * 100) / 100;
-      const txUuid = uuidv4();
-
-      // Ledger credit
-      const txnId = await WalletModel.insertLedger(conn, {
-        uuid: txUuid,
+      const mutation = await WalletService.mutateBalance(tx, {
         userId,
         type: "promotion",
         direction: "credit",
-        amount: promoAmount.toFixed(2),
-        balanceBefore: curBal.toFixed(2),
-        balanceAfter: nextBal.toFixed(2),
+        amount: Number(promo.amount),
         referenceType: "promotion",
         referenceId: promo.id,
         idempotencyKey: `promo:${promo.id}:user:${userId}`,
+        metadata: {
+          promo_code: promo.code,
+          promo_name: promo.name,
+        },
       });
 
-      // Update user wallet balance cache
-      await UserModel.updateBalance(conn, userId, nextBal.toFixed(2));
-
-      // Record promotion grant
-      await conn.execute(
-        `INSERT INTO wallet_promotion_grants (promotion_id, user_id, txn_id)
-         VALUES (?, ?, ?)`,
-        [promo.id, userId, txnId],
-      );
+      await tx.walletPromotionGrant.create({
+        data: {
+          promotionId: promo.id,
+          userId,
+          txnId: mutation.txnId,
+        },
+      });
     }
   }
 }

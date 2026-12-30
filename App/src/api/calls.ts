@@ -66,6 +66,7 @@ export type CallHistoryRow = {
   peerNickname: string;
   peerAvatar: string | null;
   peerIsOnline: boolean;
+  peerLastSeenAt?: string | null;
   peerIsFemale: boolean;
   startTime: string;
   endTime: string;
@@ -95,6 +96,7 @@ export type CallHistoryDirection =
 export type CallHistoryFilters = {
   direction?: CallHistoryDirection;
   search?: string;
+  onlineOnly?: boolean;
   limit?: number;
   offset?: number;
 };
@@ -139,6 +141,9 @@ export const callsApi = {
     }
     if (filters.search) {
       params.set("search", filters.search);
+    }
+    if (filters.onlineOnly) {
+      params.set("onlineOnly", "true");
     }
     params.set("limit", String(filters.limit ?? 20));
     params.set("offset", String(filters.offset ?? 0));

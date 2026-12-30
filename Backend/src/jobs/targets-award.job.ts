@@ -1,34 +1,37 @@
 import { TargetsService } from "../modules/targets/targets.service.js";
-import { logger } from "../utils/logger.util.js";
+import { logger } from "../shared/logger.js";
 
-/**
- * Runs hourly.
- * - Sweeps the current month so newly created/edited global targets credit achievers automatically.
- * - On the 1st of each month (00:00 UTC), performs a final sweep of the previous month.
- */
-export function startTargetsAwardDaemon(): void {
-  const tick = async () => {
-    const now = new Date();
-    const currYear = now.getUTCFullYear();
-    const currMonth = now.getUTCMonth() + 1;
+const ONE_HOUR_MS = 60 * 60 * 1000;
+let timer: NodeJS.Timeout | null = null;
 
-    try {
-      await TargetsService.awardCompletedTargets(currYear, currMonth);
+async function runTargetsSweep(): Promise<void> {
+  const now = new Date();
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth() + 1;
 
-      if (now.getUTCDate() === 1 && now.getUTCHours() === 0) {
-        const prevYear = currMonth === 1 ? currYear - 1 : currYear;
-        const prevMonth = currMonth === 1 ? 12 : currMonth - 1;
-        const result = await TargetsService.awardCompletedTargets(
-          prevYear,
-          prevMonth,
-        );
-        logger.info(result, "previous month target awards sweep completed");
-      }
-    } catch (err) {
-      logger.error({ err }, "monthly target award daemon failed");
-    }
-  };
+  await TargetsService.awardCompletedTargets(year, month);
 
-  setInterval(tick, 60 * 60 * 1000);
-  logger.info("Targets award daemon started");
+  // Also sweep previous month in case calls finalized near month rollover
+  const prevDate = new Date(Date.UTC(year, month - 2, 1));
+  await TargetsService.awardCompletedTargets(
+    prevDate.getUTCFullYear(),
+    prevDate.getUTCMonth() + 1,
+  );
+}
+
+export function startTargetsAwardJob(): void {
+  if (timer) return;
+  timer = setInterval(() => {
+    runTargetsSweep().catch((err) => {
+      logger.warn({ err }, "[TargetsAwardJob] Hourly sweep failed");
+    });
+  }, ONE_HOUR_MS);
+  logger.info("[TargetsAwardJob] Started (hourly interval)");
+}
+
+export function stopTargetsAwardJob(): void {
+  if (timer) {
+    clearInterval(timer);
+    timer = null;
+  }
 }

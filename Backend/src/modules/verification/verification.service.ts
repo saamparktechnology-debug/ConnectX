@@ -1,155 +1,108 @@
 import { v4 as uuidv4 } from "uuid";
-import { pool } from "../../config/database.js";
-import { VerificationModel } from "../../models/verification.model.js";
-import { UserModel } from "../../models/user.model.js";
-import { AdminModel } from "../../models/admin.model.js";
-import { AppError } from "../../middleware/error.middleware.js";
-import { emitToUser } from "../../socket/socket.server.js";
+import { prisma } from "../../config/prisma.js";
+import { AppError } from "../../shared/errors.js";
 
 export class VerificationService {
-  public static async submitVoice(
+  static async submitVoice(
     userId: number,
-    data: {
+    body: {
       voiceUrl: string;
-      durationSec: number;
-      mime: string;
-      sizeBytes: number;
+      voiceDurationSec?: number;
+      voiceMime?: string;
+      voiceSizeBytes?: number;
     },
   ) {
-    if (data.durationSec < 5 || data.durationSec > 120) {
-      throw new AppError(
-        400,
-        "INVALID_VOICE_DURATION",
-        "Recording must be between 5 and 120 seconds.",
-      );
+    if (!body.voiceUrl) {
+      throw new AppError(400, "MISSING_VOICE_URL", "voiceUrl is required.");
     }
 
-    const uuid = uuidv4();
-    await VerificationModel.create({
-      uuid,
-      userId,
-      voiceUrl: data.voiceUrl,
-      durationSec: data.durationSec,
-      mime: data.mime,
-      sizeBytes: data.sizeBytes,
+    const submission = await prisma.$transaction(async (tx) => {
+      const created = await tx.verificationSubmission.create({
+        data: {
+          uuid: uuidv4(),
+          userId,
+          voiceUrl: body.voiceUrl,
+          voiceDurationSec: Number(body.voiceDurationSec || 5),
+          voiceMime: body.voiceMime || "audio/m4a",
+          voiceSizeBytes: Number(body.voiceSizeBytes || 0),
+          status: "pending",
+        },
+      });
+
+      await tx.user.update({
+        where: { id: userId },
+        data: { verificationStatus: "pending" },
+      });
+
+      return created;
     });
 
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      await VerificationModel.setUserVerificationStatus(
-        conn,
-        userId,
-        "pending",
-      );
-      await conn.commit();
-    } catch (e) {
-      await conn.rollback();
-      throw e;
-    } finally {
-      conn.release();
-    }
-
-    // Notify the user (in case they have another device open)
-    emitToUser(userId, "verification:updated", { status: "pending" });
-
-    return { submissionUuid: uuid, status: "pending" };
+    return {
+      id: submission.id,
+      uuid: submission.uuid,
+      status: submission.status,
+      voiceUrl: submission.voiceUrl,
+    };
   }
 
-  public static async reviewSubmission(
+  static async reviewSubmission(
     adminId: number,
     submissionId: number,
-    action: "approved" | "rejected",
+    action: "approve" | "reject" | "approved" | "rejected",
     reasonCode?: string,
     reasonNote?: string,
   ) {
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
+    const nextStatus =
+      action === "approve" || action === "approved" ? "approved" : "rejected";
 
-      const submission = await VerificationModel.lockById(conn, submissionId);
-      if (!submission || submission.status !== "pending") {
-        throw new AppError(
-          400,
-          "SUBMISSION_NOT_PENDING",
-          "Submission is not in a pending state.",
-        );
-      }
-
-      if (action === "approved") {
-        await VerificationModel.review(
-          conn,
-          submission.id,
-          "approved",
-          adminId,
-        );
-        await VerificationModel.setUserVerificationStatus(
-          conn,
-          submission.user_id,
-          "approved",
-        );
-      } else {
-        if (!reasonCode)
-          throw new AppError(
-            400,
-            "REASON_REQUIRED",
-            "Rejection reason code is mandatory.",
-          );
-
-        const isTerminal = [
-          "ai_voice",
-          "abusive_content",
-          "suspended",
-        ].includes(reasonCode);
-
-        await VerificationModel.review(
-          conn,
-          submission.id,
-          "rejected",
-          adminId,
-          reasonCode,
-          reasonNote,
-        );
-        await VerificationModel.setUserVerificationStatus(
-          conn,
-          submission.user_id,
-          "rejected",
-        );
-
-        if (isTerminal) {
-          await UserModel.suspendAccount(
-            conn,
-            submission.user_id,
-            adminId,
-            `Verification Rejected: ${reasonCode}`,
-          );
-        }
-      }
-
-      await AdminModel.insertAuditLog({
-        adminId,
-        action: `verification.${action}`,
-        entityType: "verification_submission",
-        entityId: String(submission.id),
-        beforeState: { status: submission.status },
-        afterState: { action, reasonCode, reasonNote },
-      });
-
-      await conn.commit();
-
-      // Notify the user over the socket
-      emitToUser(submission.user_id, "verification:updated", {
-        status: action === "approved" ? "approved" : "rejected",
-        reason: reasonCode,
-        note: reasonNote,
-      });
-
-      return { id: submission.id, result: action };
-    } catch (err) {
-      await conn.rollback();
-      throw err;
-    } finally {
-      conn.release();
+    const submission = await prisma.verificationSubmission.findUnique({
+      where: { id: submissionId },
+    });
+    if (!submission) {
+      throw new AppError(404, "SUBMISSION_NOT_FOUND", "Verification submission not found.");
     }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.verificationSubmission.update({
+        where: { id: submission.id },
+        data: {
+          status: nextStatus,
+          reviewedBy: adminId,
+          reviewedAt: new Date(),
+          rejectionReasonCode: nextStatus === "rejected" ? (reasonCode ?? null) : null,
+          rejectionReasonNote: nextStatus === "rejected" ? (reasonNote ?? null) : null,
+        },
+      });
+
+      await tx.user.update({
+        where: { id: submission.userId },
+        data: { verificationStatus: nextStatus },
+      });
+
+      await tx.adminAuditLog.create({
+        data: {
+          adminId,
+          action:
+            nextStatus === "approved"
+              ? "KYC_VOICE_APPROVED"
+              : "KYC_VOICE_REJECTED",
+          entityType: "verification_submission",
+          entityId: String(submission.id),
+          beforeState: { status: submission.status },
+          afterState: {
+            status: nextStatus,
+            userId: submission.userId,
+            reasonCode: reasonCode ?? null,
+            reasonNote: reasonNote ?? null,
+          },
+        },
+      });
+    });
+
+    return {
+      id: submission.id,
+      userId: submission.userId,
+      status: nextStatus,
+    };
   }
 }

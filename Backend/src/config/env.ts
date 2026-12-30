@@ -4,35 +4,37 @@ import { z } from "zod";
 
 dotenv.config();
 
+// Support existing DB_* env vars by assembling DATABASE_URL automatically if unset
+if (
+  !process.env.DATABASE_URL &&
+  process.env.DB_HOST &&
+  process.env.DB_USER &&
+  process.env.DB_NAME
+) {
+  const user = encodeURIComponent(process.env.DB_USER);
+  const pass = encodeURIComponent(process.env.DB_PASSWORD ?? "");
+  const host = process.env.DB_HOST;
+  const port = process.env.DB_PORT || "3306";
+  const db = process.env.DB_NAME;
+  process.env.DATABASE_URL = `mysql://${user}:${pass}@${host}:${port}/${db}`;
+}
+
 const envSchema = z.object({
   NODE_ENV: z
     .enum(["development", "test", "production"])
     .default("development"),
   PORT: z
     .string()
-    .default("5000")
+    .default("5001")
     .transform((v) => parseInt(v, 10)),
+  PUBLIC_BASE_URL: z.string().url().optional(),
 
-  // Database (Hostinger Managed MySQL 8)
-  DB_HOST: z.string().min(1),
-  DB_PORT: z
-    .string()
-    .default("3306")
-    .transform((v) => parseInt(v, 10)),
-  DB_USER: z.string().min(1),
-  DB_PASSWORD: z.string(),
-  DB_NAME: z.string().min(1),
-  DB_CONNECTION_LIMIT: z
-    .string()
-    .default("25")
-    .transform((v) => parseInt(v, 10)),
+  DATABASE_URL: z.string().min(1),
 
-  // Security & Encryption
   JWT_ACCESS_SECRET: z.string().min(32),
   JWT_REFRESH_SECRET: z.string().min(32),
-  ENCRYPTION_MASTER_KEY: z.string().length(64), // 32-byte hex for AES-256-GCM
+  ENCRYPTION_MASTER_KEY: z.string().length(64),
 
-  // PayU Decided Specs
   PAYU_MERCHANT_KEY: z.string().min(1),
   PAYU_MERCHANT_SALT: z.string().min(1),
   PAYU_ENV: z.enum(["test", "production"]).default("test"),
@@ -40,14 +42,11 @@ const envSchema = z.object({
   PAYU_FAILURE_URL: z.string().url(),
   PAYU_BASE_URL: z.string().url(),
 
-  // ZEGOCLOUD Audio Engine
   ZEGO_APP_ID: z.string().transform((v) => parseInt(v, 10)),
   ZEGO_SERVER_SECRET: z.string().min(32),
 
-  // CORS
   ALLOWED_ORIGINS: z.string().default("*"),
 
-  // SMS / OTP
   SMS_PROVIDER: z
     .enum(["mock", "startmessaging", "msg91", "twilio"])
     .default("mock"),

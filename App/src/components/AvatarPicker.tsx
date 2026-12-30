@@ -20,6 +20,7 @@ type ServerPresetAvatar = {
 
 type Props = {
   nickname: string;
+  gender?: "male" | "female";
   value: string | null;
   onChange: (uri: string) => void;
   onUploadComplete?: (url: string) => void;
@@ -27,6 +28,7 @@ type Props = {
 
 export function AvatarPicker({
   nickname,
+  gender,
   value,
   onChange,
   onUploadComplete,
@@ -34,9 +36,13 @@ export function AvatarPicker({
   const { colors, spacing } = useTheme();
 
   const { data, isLoading } = useQuery({
-    queryKey: ["users", "preset-avatars"],
+    queryKey: ["users", "preset-avatars", gender ?? "all"],
     queryFn: () =>
-      get<{ avatars: ServerPresetAvatar[] }>("/users/preset-avatars"),
+      get<{ avatars: ServerPresetAvatar[] }>(
+        gender
+          ? `/users/preset-avatars?gender=${encodeURIComponent(gender)}`
+          : "/users/preset-avatars",
+      ),
     staleTime: 60_000,
   });
 

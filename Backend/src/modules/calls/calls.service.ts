@@ -1,786 +1,803 @@
-import { pool } from "../../config/database.js";
+import { Prisma } from "@prisma/client";
 import { v4 as uuidv4 } from "uuid";
-import { ZegoCloudService } from "./zegocloud.service.js";
+import { prisma } from "../../config/prisma.js";
+import { env } from "../../config/env.js";
+import { AppError } from "../../shared/errors.js";
+import { ZegoCloudService } from "./zego.service.js";
 import { WalletService } from "../wallet/wallet.service.js";
-import { UserModel } from "../../models/user.model.js";
-import { CallModel } from "../../models/call.model.js";
-import { AppError } from "../../middleware/error.middleware.js";
-import { clearCallHeartbeats, emitToUser } from "../../socket/socket.server.js";
 import { TargetsService } from "../targets/targets.service.js";
-import { logger } from "../../utils/logger.util.js";
+import {
+  clearCallHeartbeats,
+  emitToUser,
+  recordCallHeartbeat,
+} from "../../socket/socket.server.js";
+import { PushService } from "../../shared/push.js";
+import { logger } from "../../shared/logger.js";
+
+export const CALLER_RATE_PER_MIN = 3.0;
+export const RECEIVER_RATE_PER_MIN = 1.5;
+export const MIN_CALL_BALANCE = 3.0;
+const RING_TIMEOUT_MS = 45_000;
 
 export class CallsService {
-  /**
-   * Server-authoritative Call Gate:
-   * 1. Acquires pessimistic row-locks on caller and companion inside a dedicated transaction.
-   * 2. Enforces caller balance sufficiency (min 1 minute at ₹3.00/min).
-   * 3. Validates that the companion is female, active, approved, and explicitly toggled online.
-   * 4. Relies on the database constraint `uq_active_receiver_lock` for anti-collision.
-   * 5. Sets 60-second ringing timeout window.
-   * 6. Emits `call:incoming` to the receiver via Socket.IO AFTER commit.
-   */
-  public static async initiateCall(callerId: number, receiverUuid: string) {
-    const conn = await pool.getConnection();
+  static async initiateCall(callerId: number, receiverUuid: string) {
+    const [caller, receiver] = await Promise.all([
+      prisma.user.findFirst({ where: { id: callerId, deletedAt: null } }),
+      prisma.user.findFirst({ where: { uuid: receiverUuid, deletedAt: null } }),
+    ]);
 
-    try {
-      await conn.beginTransaction();
+    if (!caller) throw new AppError(404, "CALLER_NOT_FOUND", "Caller not found.");
+    if (!receiver) {
+      throw new AppError(404, "RECEIVER_NOT_FOUND", "Companion not found.");
+    }
+    if (caller.id === receiver.id) {
+      throw new AppError(400, "SELF_CALL", "Cannot call yourself.");
+    }
+    if (Number(caller.walletBalance) < MIN_CALL_BALANCE) {
+      throw new AppError(
+        402,
+        "INSUFFICIENT_BALANCE",
+        `Minimum balance of ₹${MIN_CALL_BALANCE.toFixed(2)} is required to start a call.`,
+      );
+    }
+    if (
+      receiver.accountState !== "active" ||
+      receiver.verificationStatus !== "approved" ||
+      !receiver.isOnline
+    ) {
+      throw new AppError(
+        409,
+        "COMPANION_OFFLINE",
+        "This companion is currently offline or unavailable.",
+      );
+    }
 
-      // 1. Lock caller row & validate balance
-      const caller = await UserModel.lockById(conn, callerId);
-      if (!caller) {
-        throw new AppError(
-          404,
-          "CALLER_NOT_FOUND",
-          "Caller account could not be found.",
-        );
-      }
-      if (caller.account_state !== "active") {
-        throw new AppError(
-          403,
-          "CALLER_INACTIVE",
-          `Your account is ${caller.account_state}.`,
-        );
-      }
+    const busyCall = await prisma.callSession.findFirst({
+      where: {
+        status: { in: ["initiated", "ringing", "accepted"] },
+        OR: [
+          { callerId: caller.id },
+          { receiverId: caller.id },
+          { callerId: receiver.id },
+          { receiverId: receiver.id },
+        ],
+      },
+      select: { id: true, callerId: true, receiverId: true },
+    });
 
-      const callerBalance = parseFloat(caller.wallet_balance);
-      if (callerBalance < 3.0) {
-        throw new AppError(
-          400,
-          "INSUFFICIENT_BALANCE",
-          "A minimum wallet balance of ₹3.00 (1 full minute) is required to place a call.",
-        );
-      }
+    if (busyCall) {
+      throw new AppError(
+        409,
+        "LINE_BUSY",
+        "Either you or the companion is already on another call.",
+      );
+    }
 
-      // 2. Lock receiver row & validate companion availability
-      const receiver = await UserModel.lockByUuid(conn, receiverUuid);
-      if (!receiver) {
-        throw new AppError(
-          404,
-          "RECEIVER_NOT_FOUND",
-          "Companion profile not found.",
-        );
-      }
+    const callUuid = uuidv4();
+    const roomId = `room_${callUuid.replace(/-/g, "").slice(0, 16)}`;
+    const expiresAt = new Date(Date.now() + RING_TIMEOUT_MS);
 
-      if (receiver.gender !== "female") {
-        throw new AppError(
-          400,
-          "INVALID_RECIPIENT",
-          "Calls can only be placed to female companion profiles.",
-        );
-      }
-
-      if (receiver.id === caller.id) {
-        throw new AppError(
-          400,
-          "SELF_CALL_PROHIBITED",
-          "You cannot call your own account.",
-        );
-      }
-
-      if (!receiver.is_online) {
-        throw new AppError(
-          400,
-          "RECEIVER_OFFLINE",
-          "Companion is currently offline and not accepting calls.",
-        );
-      }
-
-      if (receiver.verification_status !== "approved") {
-        throw new AppError(
-          403,
-          "RECEIVER_UNVERIFIED",
-          "Companion profile is not verified to receive calls.",
-        );
-      }
-
-      if (receiver.account_state !== "active") {
-        throw new AppError(
-          403,
-          "RECEIVER_INACTIVE",
-          "Companion is currently unavailable.",
-        );
-      }
-
-      // 3. Provision Call Session & ZEGOCLOUD Room
-      const sessionUuid = uuidv4();
-      const roomId = `room_${sessionUuid.replace(/-/g, "")}`;
-      const expiresAt = new Date(Date.now() + 60 * 1000);
-
-      await CallModel.insertSession(conn, {
-        uuid: sessionUuid,
+    const session = await prisma.callSession.create({
+      data: {
+        uuid: callUuid,
         roomId,
         callerId: caller.id,
         receiverId: receiver.id,
+        status: "ringing",
         expiresAt,
-      });
+      },
+    });
 
-      // 4. Generate scoped privilege tokens for both peers
-      const callerToken = ZegoCloudService.generateRoomToken(
-        String(caller.id),
-        roomId,
-      );
+    const callerToken = ZegoCloudService.generateRoomToken(String(caller.id));
 
-      await conn.commit();
+    emitToUser(receiver.id, "call:incoming", {
+      callUuid: session.uuid,
+      roomId: session.roomId,
+      caller: {
+        id: caller.id,
+        uuid: caller.uuid,
+        nickname: caller.nickname,
+        avatarUrl: caller.avatarUrl,
+      },
+      expiresAt: session.expiresAt,
+    });
 
-      // 5. Emit `call:incoming` to receiver AFTER commit (durable)
-      emitToUser(receiver.id, "call:incoming", {
-        sessionUuid,
-        roomId,
-        callerId: caller.id,
+    PushService.sendToUser(receiver.id, {
+      title: "Incoming Voice Call",
+      body: `${caller.nickname} is calling you on ConnectX`,
+      data: {
+        type: "incoming_call",
+        callUuid: session.uuid,
+        roomId: session.roomId,
         callerNickname: caller.nickname,
-        callerAvatar: caller.avatar_url,
-        callerLanguage: caller.primary_language,
-        secondsUntilExpiry: 60,
-      });
+      },
+      channelId: "calls",
+      priority: "high",
+    }).catch(() => {});
 
-      // 6. Fire-and-forget push so receiver wakes even if app is closed
-      import("../../services/push.service.js")
-        .then(({ PushService }) => {
-          PushService.pushToUser(receiver.id, {
-            title: "Incoming Call",
-            body: `${caller.nickname} is calling you`,
-            data: {
-              type: "call:incoming",
-              sessionUuid,
-              roomId,
-              callerId: caller.id,
-              callerNickname: caller.nickname,
-              callerAvatar: caller.avatar_url,
-              secondsUntilExpiry: 60,
-            },
-            sound: "default",
-            priority: "high",
-            channelId: "incoming_call",
-          }).catch(() => {});
-        })
-        .catch(() => {});
-
-      return {
-        sessionUuid,
-        roomId,
-        callerToken,
-        receiverUuid: receiver.uuid,
-        receiverNickname: receiver.nickname,
-        timeoutSeconds: 60,
-      };
-    } catch (err) {
-      await conn.rollback();
-      throw err;
-    } finally {
-      conn.release();
-    }
+    return {
+      callUuid: session.uuid,
+      roomId: session.roomId,
+      status: session.status,
+      expiresAt: session.expiresAt,
+      zegoAppId: env.ZEGO_APP_ID,
+      zegoToken: callerToken,
+      receiver: {
+        id: receiver.id,
+        uuid: receiver.uuid,
+        nickname: receiver.nickname,
+        avatarUrl: receiver.avatarUrl,
+      },
+    };
   }
 
-  public static async initiateRandomCall(callerId: number) {
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-
-      const caller = await UserModel.lockById(conn, callerId);
-      if (!caller)
-        throw new AppError(
-          404,
-          "CALLER_NOT_FOUND",
-          "Caller account not found.",
-        );
-      if (caller.account_state !== "active") {
-        throw new AppError(
-          403,
-          "CALLER_INACTIVE",
-          `Your account is ${caller.account_state}.`,
-        );
-      }
-      if (caller.gender !== "male") {
-        throw new AppError(
-          403,
-          "FORBIDDEN",
-          "Only male callers can start random calls.",
-        );
-      }
-      if (parseFloat(caller.wallet_balance) < 3.0) {
-        throw new AppError(
-          400,
-          "INSUFFICIENT_BALANCE",
-          "Minimum ₹3.00 required.",
-        );
-      }
-
-      // Pick up to 3 random online, approved, active females not in an active session
-      const [rows]: any = await conn.execute(
-        `SELECT u.id, u.uuid, u.nickname, u.avatar_url
-         FROM users u
-        WHERE u.gender = 'female'
-          AND u.is_online = TRUE
-          AND u.verification_status = 'approved'
-          AND u.account_state = 'active'
-          AND u.deleted_at IS NULL
-          AND u.id <> ?
-          AND NOT EXISTS (
-            SELECT 1 FROM call_sessions cs
-             WHERE cs.receiver_id = u.id
-               AND cs.status IN ('initiated','ringing','accepted')
-          )
-        ORDER BY RAND()
-        LIMIT 3
-        FOR UPDATE`,
-        [callerId],
+  static async initiateRandomCall(callerId: number) {
+    const caller = await prisma.user.findFirst({
+      where: { id: callerId, deletedAt: null },
+    });
+    if (!caller) throw new AppError(404, "CALLER_NOT_FOUND", "Caller not found.");
+    if (Number(caller.walletBalance) < MIN_CALL_BALANCE) {
+      throw new AppError(
+        402,
+        "INSUFFICIENT_BALANCE",
+        `Minimum balance of ₹${MIN_CALL_BALANCE.toFixed(2)} is required to start a call.`,
       );
+    }
 
-      if (!rows.length) {
-        throw new AppError(
-          404,
-          "NO_FEMALES_AVAILABLE",
-          "No companions online right now.",
-        );
-      }
+    const callerBusy = await prisma.callSession.findFirst({
+      where: {
+        status: { in: ["initiated", "ringing", "accepted"] },
+        OR: [{ callerId }, { receiverId: callerId }],
+      },
+      select: { id: true },
+    });
+    if (callerBusy) {
+      throw new AppError(409, "CALLER_BUSY", "You already have an active call.");
+    }
 
-      const sessionUuid = uuidv4();
-      const roomId = `room_${sessionUuid.replace(/-/g, "")}`;
-      const expiresAt = new Date(Date.now() + 60_000);
+    const busySessions = await prisma.callSession.findMany({
+      where: { status: { in: ["initiated", "ringing", "accepted"] } },
+      select: { receiverId: true, callerId: true },
+    });
+    const busyIds = new Set<number>([callerId]);
+    for (const s of busySessions) {
+      if (s.receiverId) busyIds.add(s.receiverId);
+      busyIds.add(s.callerId);
+    }
 
-      const [insResult]: any = await conn.execute(
-        `INSERT INTO call_sessions
-         (uuid, room_id, caller_id, receiver_id, status, is_random, expires_at)
-       VALUES (?, ?, ?, NULL, 'ringing', 1, ?)`,
-        [sessionUuid, roomId, callerId, expiresAt],
+    const candidates = await prisma.user.findMany({
+      where: {
+        gender: "female",
+        isOnline: true,
+        verificationStatus: "approved",
+        accountState: "active",
+        deletedAt: null,
+        id: { notIn: Array.from(busyIds) },
+      },
+      orderBy: { lastSeenAt: "desc" },
+      take: 5,
+    });
+
+    if (candidates.length === 0) {
+      throw new AppError(
+        404,
+        "NO_COMPANIONS_AVAILABLE",
+        "No companions are currently online. Please try again shortly.",
       );
-      const sessionId = insResult.insertId;
+    }
 
-      for (const r of rows) {
-        await conn.execute(
-          `INSERT INTO call_broadcast_targets (session_id, receiver_id)
-         VALUES (?, ?)`,
-          [sessionId, r.id],
-        );
-      }
+    const callUuid = uuidv4();
+    const roomId = `room_${callUuid.replace(/-/g, "").slice(0, 16)}`;
+    const expiresAt = new Date(Date.now() + RING_TIMEOUT_MS);
 
-      const callerToken = ZegoCloudService.generateRoomToken(
-        String(caller.id),
-        roomId,
-      );
-
-      await conn.commit();
-
-      // Emit to all targets
-      for (const r of rows) {
-        emitToUser(r.id, "call:random-incoming", {
-          sessionUuid,
+    const session = await prisma.$transaction(async (tx) => {
+      const created = await tx.callSession.create({
+        data: {
+          uuid: callUuid,
           roomId,
-          callerId: caller.id,
-          callerNickname: caller.nickname,
-          callerAvatar: caller.avatar_url,
-          secondsUntilExpiry: 60,
+          callerId,
+          receiverId: null,
+          status: "ringing",
+          expiresAt,
+        },
+      });
+
+      await tx.callBroadcastTarget.createMany({
+        data: candidates.map((c) => ({
+          sessionId: created.id,
+          receiverId: c.id,
+          status: "ringing",
+        })),
+      });
+
+      return created;
+    });
+
+    const callerToken = ZegoCloudService.generateRoomToken(String(caller.id));
+
+    for (const c of candidates) {
+      emitToUser(c.id, "call:incoming", {
+        callUuid: session.uuid,
+        roomId: session.roomId,
+        isRandom: true,
+        caller: {
+          id: caller.id,
+          uuid: caller.uuid,
+          nickname: caller.nickname,
+          avatarUrl: caller.avatarUrl,
+        },
+        expiresAt: session.expiresAt,
+      });
+
+      PushService.sendToUser(c.id, {
+        title: "Incoming Random Call",
+        body: `${caller.nickname} is looking to talk`,
+        data: {
+          type: "incoming_call",
+          callUuid: session.uuid,
+          roomId: session.roomId,
+        },
+        channelId: "calls",
+        priority: "high",
+      }).catch(() => {});
+    }
+
+    return {
+      callUuid: session.uuid,
+      roomId: session.roomId,
+      status: session.status,
+      expiresAt: session.expiresAt,
+      zegoAppId: env.ZEGO_APP_ID,
+      zegoToken: callerToken,
+      broadcastCount: candidates.length,
+    };
+  }
+
+  static async getIncomingCall(userId: number) {
+    const now = new Date();
+    const direct = await prisma.callSession.findFirst({
+      where: {
+        receiverId: userId,
+        status: "ringing",
+        expiresAt: { gt: now },
+      },
+      include: {
+        caller: {
+          select: { id: true, uuid: true, nickname: true, avatarUrl: true },
+        },
+      },
+      orderBy: { id: "desc" },
+    });
+
+    if (direct) {
+      return {
+        callUuid: direct.uuid,
+        roomId: direct.roomId,
+        expiresAt: direct.expiresAt,
+        caller: direct.caller,
+      };
+    }
+
+    const broadcast = await prisma.callBroadcastTarget.findFirst({
+      where: {
+        receiverId: userId,
+        status: "ringing",
+        session: { status: "ringing", expiresAt: { gt: now } },
+      },
+      include: {
+        session: {
+          include: {
+            caller: {
+              select: { id: true, uuid: true, nickname: true, avatarUrl: true },
+            },
+          },
+        },
+      },
+      orderBy: { id: "desc" },
+    });
+
+    if (broadcast) {
+      return {
+        callUuid: broadcast.session.uuid,
+        roomId: broadcast.session.roomId,
+        expiresAt: broadcast.session.expiresAt,
+        caller: broadcast.session.caller,
+      };
+    }
+
+    return null;
+  }
+
+  static async acceptCall(receiverId: number, callUuid: string) {
+    const result = await prisma.$transaction(async (tx) => {
+      const session = await tx.callSession.findUnique({
+        where: { uuid: callUuid },
+      });
+      if (!session) {
+        throw new AppError(404, "CALL_NOT_FOUND", "Call session not found.");
+      }
+      if (session.status !== "ringing") {
+        throw new AppError(
+          409,
+          "CALL_NOT_RINGING",
+          "Call is no longer ringing or was already accepted.",
+        );
+      }
+
+      if (session.receiverId && session.receiverId !== receiverId) {
+        throw new AppError(403, "FORBIDDEN", "You are not the target of this call.");
+      }
+
+      if (!session.receiverId) {
+        const target = await tx.callBroadcastTarget.findUnique({
+          where: {
+            sessionId_receiverId: { sessionId: session.id, receiverId },
+          },
+        });
+        if (!target || target.status !== "ringing") {
+          throw new AppError(
+            403,
+            "NOT_INVITED",
+            "You were not invited to this call.",
+          );
+        }
+
+        await tx.callBroadcastTarget.update({
+          where: { id: target.id },
+          data: { status: "accepted" },
+        });
+        await tx.callBroadcastTarget.updateMany({
+          where: {
+            sessionId: session.id,
+            receiverId: { not: receiverId },
+            status: "ringing",
+          },
+          data: { status: "cancelled" },
         });
       }
 
-      return {
-        sessionUuid,
-        roomId,
-        callerToken,
-        timeoutSeconds: 60,
-        targetCount: rows.length,
-      };
-    } catch (err) {
-      await conn.rollback();
-      throw err;
-    } finally {
-      conn.release();
+      const updated = await tx.callSession.update({
+        where: { id: session.id },
+        data: {
+          receiverId,
+          status: "accepted",
+          acceptedAt: new Date(),
+        },
+      });
+
+      const otherTargets = await tx.callBroadcastTarget.findMany({
+        where: { sessionId: session.id, receiverId: { not: receiverId } },
+        select: { receiverId: true },
+      });
+
+      return { session: updated, otherTargetIds: otherTargets.map((t) => t.receiverId) };
+    });
+
+    recordCallHeartbeat(callUuid, result.session.callerId);
+    recordCallHeartbeat(callUuid, receiverId);
+
+    const receiver = await prisma.user.findUnique({
+      where: { id: receiverId },
+      select: { id: true, uuid: true, nickname: true, avatarUrl: true },
+    });
+
+    const receiverToken = ZegoCloudService.generateRoomToken(String(receiverId));
+
+    emitToUser(result.session.callerId, "call:accepted", {
+      callUuid: result.session.uuid,
+      roomId: result.session.roomId,
+      acceptedAt: result.session.acceptedAt,
+      receiver,
+    });
+
+    for (const otherId of result.otherTargetIds) {
+      emitToUser(otherId, "call:ended", {
+        callUuid: result.session.uuid,
+        reason: "accepted_by_other",
+      });
     }
-  }
-
-  /**
-   * Companion accepts a ringing call.
-   * Only the assigned receiver may accept. Only valid while status ∈ (initiated, ringing).
-   * Emits `call:accepted` to BOTH peers after commit.
-   */
-  public static async acceptCall(receiverId: number, sessionUuid: string) {
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-
-      const session = await CallModel.lockSessionByUuid(conn, sessionUuid);
-      if (!session)
-        throw new AppError(404, "SESSION_NOT_FOUND", "Call session not found.");
-
-      const isRandom = (session as any).is_random === 1;
-
-      if (isRandom) {
-        // Must be one of the broadcast targets
-        const [trows]: any = await conn.execute(
-          `SELECT id FROM call_broadcast_targets
-          WHERE session_id = ? AND receiver_id = ?
-          LIMIT 1`,
-          [session.id, receiverId],
-        );
-        if (!trows.length) {
-          throw new AppError(
-            403,
-            "FORBIDDEN",
-            "Not a target of this broadcast.",
-          );
-        }
-      } else if (session.receiver_id !== receiverId) {
-        throw new AppError(
-          403,
-          "FORBIDDEN",
-          "You are not the assigned receiver.",
-        );
-      }
-
-      if (session.status === "accepted") {
-        await conn.commit();
-        return { status: "accepted" };
-      }
-      if (!["initiated", "ringing"].includes(session.status)) {
-        throw new AppError(
-          400,
-          "CALL_EXPIRED_OR_INVALID",
-          `Call is ${session.status}.`,
-        );
-      }
-
-      const now = Date.now();
-      if (new Date(session.expires_at).getTime() <= now) {
-        throw new AppError(
-          400,
-          "CALL_EXPIRED_OR_INVALID",
-          "Call request expired.",
-        );
-      }
-
-      await conn.execute(
-        `UPDATE call_sessions
-          SET status = 'accepted', accepted_at = NOW(3), receiver_id = ?
-        WHERE id = ?`,
-        [receiverId, session.id],
-      );
-
-      if (isRandom) {
-        await conn.execute(
-          `UPDATE call_broadcast_targets
-            SET responded_at = NOW(3), accepted = (receiver_id = ?)
-          WHERE session_id = ? AND responded_at IS NULL`,
-          [receiverId, session.id],
-        );
-      }
-
-      await conn.commit();
-
-      emitToUser(session.caller_id, "call:accepted", { sessionUuid });
-      emitToUser(receiverId, "call:accepted", { sessionUuid });
-
-      if (isRandom) {
-        // Notify all losing targets
-        const [losers]: any = await conn.execute(
-          `SELECT receiver_id FROM call_broadcast_targets
-          WHERE session_id = ? AND receiver_id <> ?`,
-          [session.id, receiverId],
-        );
-        for (const l of losers) {
-          emitToUser(l.receiver_id, "call:random-taken", { sessionUuid });
-        }
-      }
-
-      return { status: "accepted" };
-    } catch (err) {
-      await conn.rollback();
-      throw err;
-    } finally {
-      conn.release();
-    }
-  }
-
-  /**
-   * Companion rejects a ringing call.
-   * Only the assigned receiver may reject. Only valid while status ∈ (initiated, ringing).
-   * Emits `call:rejected` to the caller after commit.
-   */
-  public static async rejectCall(receiverId: number, sessionUuid: string) {
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-
-      const session = await CallModel.lockSessionByUuid(conn, sessionUuid);
-      if (!session)
-        throw new AppError(404, "SESSION_NOT_FOUND", "Call session not found.");
-
-      const isRandom = (session as any).is_random === 1;
-
-      if (isRandom) {
-        const [trows]: any = await conn.execute(
-          `SELECT id FROM call_broadcast_targets
-          WHERE session_id = ? AND receiver_id = ? AND responded_at IS NULL
-          LIMIT 1`,
-          [session.id, receiverId],
-        );
-        if (!trows.length) {
-          await conn.commit();
-          return { status: session.status };
-        }
-        await conn.execute(
-          `UPDATE call_broadcast_targets SET responded_at = NOW(3), accepted = 0 WHERE id = ?`,
-          [trows[0].id],
-        );
-
-        // If all targets rejected, mark session missed
-        const [pending]: any = await conn.execute(
-          `SELECT COUNT(*) AS c FROM call_broadcast_targets
-          WHERE session_id = ? AND responded_at IS NULL`,
-          [session.id],
-        );
-        if (Number(pending[0].c) === 0) {
-          await CallModel.updateEnded(
-            conn,
-            session.id,
-            "missed",
-            new Date(),
-            "user_ended",
-          );
-          await conn.commit();
-          emitToUser(session.caller_id, "call:rejected", { sessionUuid });
-        } else {
-          await conn.commit();
-        }
-        return { status: "rejected" };
-      }
-
-      // Original non-random behavior
-      if (session.receiver_id !== receiverId) {
-        throw new AppError(
-          403,
-          "FORBIDDEN",
-          "You are not the assigned receiver.",
-        );
-      }
-      if (
-        ["rejected", "missed", "cancelled", "completed", "failed"].includes(
-          session.status,
-        )
-      ) {
-        await conn.commit();
-        return { status: session.status };
-      }
-      if (!["initiated", "ringing"].includes(session.status)) {
-        throw new AppError(
-          400,
-          "CALL_NOT_RINGING",
-          `Call is ${session.status}.`,
-        );
-      }
-
-      await CallModel.updateEnded(
-        conn,
-        session.id,
-        "rejected",
-        new Date(),
-        "user_ended",
-      );
-      await conn.commit();
-      emitToUser(session.caller_id, "call:rejected", { sessionUuid });
-      return { status: "rejected" };
-    } catch (err) {
-      await conn.rollback();
-      throw err;
-    } finally {
-      conn.release();
-    }
-  }
-
-  /**
-   * Read-only live status of a single call session.
-   * Kept as a fallback — the primary mechanism is now socket events.
-   * Only visible to the caller or receiver of that session.
-   */
-  public static async getCallStatus(userId: number, sessionUuid: string) {
-    const [rows]: any = await pool.execute(
-      `SELECT cs.id, cs.uuid, cs.room_id, cs.status,
-              cs.caller_id, cs.receiver_id,
-              cs.initiated_at, cs.expires_at, cs.accepted_at, cs.ended_at,
-              cs.end_reason,
-              caller.nickname AS caller_nickname,
-              receiver.nickname AS receiver_nickname
-         FROM call_sessions cs
-         LEFT JOIN users caller   ON cs.caller_id   = caller.id
-         LEFT JOIN users receiver ON cs.receiver_id = receiver.id
-        WHERE cs.uuid = ?
-        LIMIT 1`,
-      [sessionUuid],
-    );
-
-    if (!rows.length) {
-      throw new AppError(404, "SESSION_NOT_FOUND", "Call session not found.");
-    }
-
-    const s = rows[0];
-    if (s.caller_id !== userId && s.receiver_id !== userId) {
-      throw new AppError(
-        403,
-        "FORBIDDEN",
-        "You are not a participant in this call.",
-      );
-    }
-
-    const now = Date.now();
-    const expiresAt = new Date(s.expires_at).getTime();
-    const secondsLeft =
-      ["initiated", "ringing"].includes(s.status) && expiresAt > now
-        ? Math.floor((expiresAt - now) / 1000)
-        : 0;
 
     return {
-      sessionUuid: s.uuid,
-      roomId: s.room_id,
-      status: s.status,
-      callerId: s.caller_id,
-      receiverId: s.receiver_id,
-      callerNickname: s.caller_nickname,
-      receiverNickname: s.receiver_nickname,
-      initiatedAt: s.initiated_at,
-      acceptedAt: s.accepted_at,
-      endedAt: s.ended_at,
-      endReason: s.end_reason,
-      secondsUntilExpiry: secondsLeft,
+      callUuid: result.session.uuid,
+      roomId: result.session.roomId,
+      status: result.session.status,
+      acceptedAt: result.session.acceptedAt,
+      zegoAppId: env.ZEGO_APP_ID,
+      zegoToken: receiverToken,
     };
   }
 
-  /**
-   * Polling fallback for the companion. Deprecated in favour of socket events
-   * but retained so a reconnecting client can re-sync its state in one shot.
-   */
-  public static async getIncomingCall(receiverId: number) {
-    const [rows]: any = await pool.execute(
-      `SELECT cs.uuid, cs.room_id, cs.caller_id, cs.expires_at, cs.initiated_at,
-              u.nickname AS caller_nickname, u.avatar_url AS caller_avatar,
-              u.primary_language AS caller_language
-         FROM call_sessions cs
-         INNER JOIN users u ON cs.caller_id = u.id
-        WHERE cs.receiver_id = ?
-          AND cs.status IN ('initiated', 'ringing')
-          AND cs.expires_at > CURRENT_TIMESTAMP(3)
-        ORDER BY cs.id DESC
-        LIMIT 1`,
-      [receiverId],
-    );
+  static async rejectCall(receiverId: number, callUuid: string) {
+    const session = await prisma.callSession.findUnique({
+      where: { uuid: callUuid },
+    });
+    if (!session) {
+      throw new AppError(404, "CALL_NOT_FOUND", "Call session not found.");
+    }
+    if (session.status !== "ringing") {
+      return { callUuid, status: session.status };
+    }
 
-    if (!rows.length) return null;
+    if (session.receiverId === null) {
+      await prisma.callBroadcastTarget.updateMany({
+        where: { sessionId: session.id, receiverId, status: "ringing" },
+        data: { status: "rejected" },
+      });
 
-    const r = rows[0];
-    const secondsLeft = Math.max(
-      0,
-      Math.floor((new Date(r.expires_at).getTime() - Date.now()) / 1000),
-    );
+      const remaining = await prisma.callBroadcastTarget.count({
+        where: { sessionId: session.id, status: "ringing" },
+      });
 
-    return {
-      sessionUuid: r.uuid,
-      roomId: r.room_id,
-      callerId: r.caller_id,
-      callerNickname: r.caller_nickname,
-      callerAvatar: r.caller_avatar,
-      callerLanguage: r.caller_language,
-      secondsUntilExpiry: secondsLeft,
-    };
+      if (remaining === 0) {
+        await prisma.callSession.update({
+          where: { id: session.id },
+          data: { status: "rejected", endedAt: new Date(), endReason: "all_rejected" },
+        });
+        emitToUser(session.callerId, "call:rejected", {
+          callUuid: session.uuid,
+          reason: "all_rejected",
+        });
+      }
+      return { callUuid, status: "rejected" };
+    }
+
+    if (session.receiverId !== receiverId && session.callerId !== receiverId) {
+      throw new AppError(403, "FORBIDDEN", "Not a participant of this call.");
+    }
+
+    await prisma.callSession.update({
+      where: { id: session.id },
+      data: { status: "rejected", endedAt: new Date(), endReason: "rejected" },
+    });
+
+    emitToUser(session.callerId, "call:rejected", {
+      callUuid: session.uuid,
+      reason: "rejected",
+    });
+
+    return { callUuid, status: "rejected" };
   }
 
-  /**
-   * Returns the caller's or receiver's own ZEGOCLOUD room token for an
-   * accepted call session.
-   */
-  public static async getRoomToken(userId: number, sessionUuid: string) {
-    const [rows]: any = await pool.execute(
-      `SELECT id, uuid, room_id, caller_id, receiver_id, status
-         FROM call_sessions
-        WHERE uuid = ?
-        LIMIT 1`,
-      [sessionUuid],
-    );
-
-    if (!rows.length) {
-      throw new AppError(404, "SESSION_NOT_FOUND", "Call session not found.");
-    }
-
-    const s = rows[0];
-
-    if (s.caller_id !== userId && s.receiver_id !== userId) {
-      throw new AppError(
-        403,
-        "FORBIDDEN",
-        "You are not a participant in this call.",
-      );
-    }
-
-    if (s.status !== "accepted") {
-      throw new AppError(
-        409,
-        "CALL_NOT_ACCEPTED",
-        `Room tokens are only issued for accepted calls. Current status: ${s.status}.`,
-      );
-    }
-
-    const token = ZegoCloudService.generateRoomToken(String(userId), s.room_id);
-
-    return {
-      sessionUuid: s.uuid,
-      roomId: s.room_id,
-      userId,
-      role: s.caller_id === userId ? "caller" : "receiver",
-      token,
-      expiresInSec: 3600,
-    };
-  }
-
-  /**
-   * Finalizes call session and executes atomic sub-minute settlement.
-   * Billing: ceil(duration_seconds / 60) * rates.
-   * A 1-second call bills 1 full minute.
-   * Emits `call:ended` to both peers after commit.
-   */
-  public static async endCall(
-    sessionUuid: string,
-    endReason:
-      | "user_ended"
-      | "balance_exhausted"
-      | "network_drop"
-      | "provider_failure"
-      | "admin_terminated",
-  ) {
-    const conn = await pool.getConnection();
-
-    try {
-      await conn.beginTransaction();
-
-      const session = await CallModel.lockSessionByUuid(conn, sessionUuid);
+  static async endCall(callUuid: string, reason = "user_ended") {
+    const outcome = await prisma.$transaction(async (tx) => {
+      const session = await tx.callSession.findUnique({
+        where: { uuid: callUuid },
+      });
       if (!session) {
-        throw new AppError(404, "SESSION_NOT_FOUND", "Call session not found.");
+        throw new AppError(404, "CALL_NOT_FOUND", "Call session not found.");
       }
 
-      // Idempotency: skip if already settled
       if (
-        ["completed", "failed", "rejected", "missed", "cancelled"].includes(
-          session.status,
-        )
+        session.status === "completed" ||
+        session.status === "cancelled" ||
+        session.status === "missed" ||
+        session.status === "rejected" ||
+        session.status === "failed"
       ) {
-        await conn.commit();
-        clearCallHeartbeats(sessionUuid);
-        return { status: session.status, billedMinutes: 0, durationSeconds: 0 };
+        return { alreadyEnded: true, session, history: null as null | { id: number; billedMinutes: number; amountDeducted: string; amountEarned: string } };
       }
 
       const now = new Date();
-      let durationSeconds = 0;
-      let billedMinutes = 0;
+      const wasAccepted = session.status === "accepted" && Boolean(session.acceptedAt);
+      const nextStatus = wasAccepted
+        ? "completed"
+        : reason === "ring_timeout"
+          ? "missed"
+          : "cancelled";
 
-      if (session.accepted_at) {
-        durationSeconds = Math.max(
-          0,
-          Math.floor(
-            (now.getTime() - new Date(session.accepted_at).getTime()) / 1000,
-          ),
-        );
-        billedMinutes = Math.ceil(durationSeconds / 60);
+      const updatedSession = await tx.callSession.update({
+        where: { id: session.id },
+        data: {
+          status: nextStatus,
+          endedAt: now,
+          endReason: reason,
+        },
+      });
+
+      await tx.callBroadcastTarget.updateMany({
+        where: { sessionId: session.id, status: "ringing" },
+        data: { status: reason === "ring_timeout" ? "missed" : "cancelled" },
+      });
+
+      if (!wasAccepted || !session.receiverId || !session.acceptedAt) {
+        return { alreadyEnded: false, session: updatedSession, history: null };
       }
 
-      const terminalStatus = session.accepted_at ? "completed" : "missed";
+      const durationSeconds = Math.max(
+        0,
+        Math.floor((now.getTime() - session.acceptedAt.getTime()) / 1000),
+      );
+      const billedMinutes =
+        durationSeconds > 0 ? Math.ceil(durationSeconds / 60) : 0;
 
-      await CallModel.updateEnded(
-        conn,
-        session.id,
-        terminalStatus,
-        now,
-        endReason,
+      const caller = await tx.user.findUnique({
+        where: { id: session.callerId },
+        select: { walletBalance: true },
+      });
+      const availableBalance = Number(caller?.walletBalance ?? 0);
+
+      const rawDebit = Number((billedMinutes * CALLER_RATE_PER_MIN).toFixed(2));
+      const actualDebit = Math.min(rawDebit, availableBalance);
+      const effectiveMinutes =
+        rawDebit > 0 ? (actualDebit / rawDebit) * billedMinutes : 0;
+      const actualEarned = Number(
+        (effectiveMinutes * RECEIVER_RATE_PER_MIN).toFixed(2),
+      );
+      const platformMargin = Number(
+        Math.max(0, actualDebit - actualEarned).toFixed(2),
       );
 
-      if (billedMinutes > 0) {
-        const calculatedDebit = Math.round(billedMinutes * 3.0 * 100) / 100;
-
-        const [callerRows]: any = await conn.execute(
-          `SELECT wallet_balance FROM users WHERE id = ? FOR UPDATE`,
-          [session.caller_id],
-        );
-        const currentBalance = parseFloat(callerRows[0]?.wallet_balance || "0");
-
-        const callerDebit = Math.min(
-          calculatedDebit,
-          Math.max(0, currentBalance),
-        );
-        const receiverCredit = Math.round(billedMinutes * 1.5 * 100) / 100;
-        const platformMargin = Math.max(
-          0,
-          Math.round((callerDebit - receiverCredit) * 100) / 100,
-        );
-
-        const callsHistoryUuid = uuidv4();
-
-        if (callerDebit > 0) {
-          await WalletService.mutateBalance(conn, {
-            userId: session.caller_id,
-            type: "call_debit",
-            direction: "debit",
-            amount: callerDebit,
-            referenceType: "call",
-            referenceId: session.id,
-            referenceUuid: callsHistoryUuid,
-            idempotencyKey: `debit:call:${session.uuid}`,
-          });
-        }
-
-        if (receiverCredit > 0) {
-          await WalletService.mutateBalance(conn, {
-            userId: session.receiver_id,
-            type: "call_credit",
-            direction: "credit",
-            amount: receiverCredit,
-            referenceType: "call",
-            referenceId: session.id,
-            referenceUuid: callsHistoryUuid,
-            idempotencyKey: `credit:call:${session.uuid}`,
-          });
-        }
-
-        await CallModel.insertCallHistory(conn, {
-          uuid: callsHistoryUuid,
+      const historyUuid = uuidv4();
+      const history = await tx.callHistory.create({
+        data: {
+          uuid: historyUuid,
           sessionId: session.id,
-          callerId: session.caller_id,
-          receiverId: session.receiver_id,
-          startTime: new Date(session.accepted_at!),
+          callerId: session.callerId,
+          receiverId: session.receiverId,
+          startTime: session.acceptedAt,
           endTime: now,
           durationSeconds,
           billedMinutes,
-          rateCaller: "3.00",
-          rateReceiver: "1.50",
-          amountDeducted: callerDebit.toFixed(2),
-          amountEarned: receiverCredit.toFixed(2),
-          platformMargin: platformMargin.toFixed(2),
+          rateCaller: new Prisma.Decimal(CALLER_RATE_PER_MIN.toFixed(2)),
+          rateReceiver: new Prisma.Decimal(RECEIVER_RATE_PER_MIN.toFixed(2)),
+          amountDeducted: new Prisma.Decimal(actualDebit.toFixed(2)),
+          amountEarned: new Prisma.Decimal(actualEarned.toFixed(2)),
+          platformMargin: new Prisma.Decimal(platformMargin.toFixed(2)),
+          status: "finalized",
+        },
+      });
+
+      if (actualDebit > 0) {
+        await WalletService.mutateBalance(tx, {
+          userId: session.callerId,
+          type: "call_debit",
+          direction: "debit",
+          amount: actualDebit,
+          referenceType: "call",
+          referenceId: history.id,
+          referenceUuid: history.uuid,
+          idempotencyKey: `call_debit:${session.uuid}`,
+          metadata: {
+            callUuid: session.uuid,
+            durationSeconds,
+            billedMinutes,
+          },
+          allowNegative: false,
         });
       }
 
-      await conn.commit();
-
-      // Evaluate global monthly targets for the female receiver immediately
-      if (billedMinutes > 0 && session.receiver_id) {
-        TargetsService.evaluateAndAwardUser(session.receiver_id).catch((err) =>
-          logger.error(
-            { err, receiverId: session.receiver_id },
-            "post-call target evaluation failed",
-          ),
-        );
+      if (actualEarned > 0) {
+        await WalletService.mutateBalance(tx, {
+          userId: session.receiverId,
+          type: "call_credit",
+          direction: "credit",
+          amount: actualEarned,
+          referenceType: "call",
+          referenceId: history.id,
+          referenceUuid: history.uuid,
+          idempotencyKey: `call_credit:${session.uuid}`,
+          metadata: {
+            callUuid: session.uuid,
+            durationSeconds,
+            billedMinutes,
+          },
+        });
       }
 
-      // Emit to both peers
-      emitToUser(session.caller_id, "call:ended", {
-        sessionUuid,
-        endReason,
-      });
-      emitToUser(session.receiver_id, "call:ended", {
-        sessionUuid,
-        endReason,
-      });
+      return {
+        alreadyEnded: false,
+        session: updatedSession,
+        history: {
+          id: history.id,
+          billedMinutes,
+          amountDeducted: actualDebit.toFixed(2),
+          amountEarned: actualEarned.toFixed(2),
+        },
+      };
+    });
 
-      clearCallHeartbeats(sessionUuid);
-      return { status: terminalStatus, billedMinutes, durationSeconds };
-    } catch (err) {
-      await conn.rollback();
-      throw err;
-    } finally {
-      conn.release();
+    clearCallHeartbeats(callUuid);
+
+    if (!outcome.alreadyEnded) {
+      const endPayload = {
+        callUuid: outcome.session.uuid,
+        status: outcome.session.status,
+        reason,
+        history: outcome.history,
+      };
+      emitToUser(outcome.session.callerId, "call:ended", endPayload);
+      if (outcome.session.receiverId) {
+        emitToUser(outcome.session.receiverId, "call:ended", endPayload);
+        if (outcome.history && outcome.history.billedMinutes > 0) {
+          TargetsService.evaluateUserCurrentMonthTargets(
+            outcome.session.receiverId,
+          ).catch((err) => {
+            logger.warn({ err }, "[Targets] Post-call target evaluation failed");
+          });
+        }
+      }
     }
+
+    return {
+      callUuid: outcome.session.uuid,
+      status: outcome.session.status,
+      endReason: outcome.session.endReason,
+      history: outcome.history,
+    };
+  }
+
+  static async getRoomToken(userId: number, callUuid: string) {
+    const session = await prisma.callSession.findUnique({
+      where: { uuid: callUuid },
+    });
+    if (!session) {
+      throw new AppError(404, "CALL_NOT_FOUND", "Call session not found.");
+    }
+    if (session.callerId !== userId && session.receiverId !== userId) {
+      throw new AppError(403, "FORBIDDEN", "Not a participant of this call.");
+    }
+    const token = ZegoCloudService.generateRoomToken(String(userId));
+    return {
+      roomId: session.roomId,
+      zegoAppId: env.ZEGO_APP_ID,
+      zegoToken: token,
+    };
+  }
+
+  static async getCallStatus(userId: number, callUuid: string) {
+    const session = await prisma.callSession.findUnique({
+      where: { uuid: callUuid },
+      include: {
+        caller: {
+          select: { id: true, uuid: true, nickname: true, avatarUrl: true },
+        },
+        receiver: {
+          select: { id: true, uuid: true, nickname: true, avatarUrl: true },
+        },
+      },
+    });
+    if (!session) {
+      throw new AppError(404, "CALL_NOT_FOUND", "Call session not found.");
+    }
+    if (session.callerId !== userId && session.receiverId !== userId) {
+      throw new AppError(403, "FORBIDDEN", "Not a participant of this call.");
+    }
+    return {
+      callUuid: session.uuid,
+      roomId: session.roomId,
+      status: session.status,
+      initiatedAt: session.initiatedAt,
+      acceptedAt: session.acceptedAt,
+      endedAt: session.endedAt,
+      endReason: session.endReason,
+      caller: session.caller,
+      receiver: session.receiver,
+    };
+  }
+
+  static async getCallHistory(
+    userId: number,
+    params: {
+      limit?: number;
+      offset?: number;
+      direction?: string;
+      search?: string;
+      onlineOnly?: boolean;
+    },
+  ) {
+    const take = Math.min(Math.max(params.limit || 20, 1), 100);
+    const skip = Math.max(params.offset || 0, 0);
+    const direction = params.direction || "all";
+    const search = (params.search || "").trim();
+
+    const andFilters: Prisma.CallHistoryWhereInput[] = [
+      { OR: [{ callerId: userId }, { receiverId: userId }] },
+    ];
+
+    if (direction === "outgoing") {
+      andFilters.push({ callerId: userId });
+    } else if (direction === "incoming") {
+      andFilters.push({ receiverId: userId });
+    } else if (direction === "missed") {
+      andFilters.push({ receiverId: userId, durationSeconds: 0 });
+    } else if (direction === "starred") {
+      andFilters.push({
+        ratings: { some: { raterId: userId, rating: { gte: 4 } } },
+      });
+    }
+
+    if (search) {
+      andFilters.push({
+        OR: [
+          { caller: { nickname: { contains: search } } },
+          { receiver: { nickname: { contains: search } } },
+        ],
+      });
+    }
+
+    if (params.onlineOnly) {
+      andFilters.push({
+        OR: [
+          { callerId: userId, receiver: { isOnline: true } },
+          { receiverId: userId, caller: { isOnline: true } },
+        ],
+      });
+    }
+
+    const where: Prisma.CallHistoryWhereInput = { AND: andFilters };
+
+    const [rows, total] = await Promise.all([
+      prisma.callHistory.findMany({
+        where,
+        include: {
+          caller: {
+            select: {
+              id: true,
+              uuid: true,
+              nickname: true,
+              avatarUrl: true,
+              isOnline: true,
+              lastSeenAt: true,
+            },
+          },
+          receiver: {
+            select: {
+              id: true,
+              uuid: true,
+              nickname: true,
+              avatarUrl: true,
+              isOnline: true,
+              lastSeenAt: true,
+            },
+          },
+          ratings: {
+            where: { raterId: userId },
+            select: { id: true, rating: true },
+            take: 1,
+          },
+        },
+        orderBy: { startTime: "desc" },
+        take,
+        skip,
+      }),
+      prisma.callHistory.count({ where }),
+    ]);
+
+    const calls = rows.map((r) => {
+      const isOutgoing = r.callerId === userId;
+      const peer = isOutgoing ? r.receiver : r.caller;
+      const myRating = r.ratings[0];
+
+      return {
+        id: r.id,
+        uuid: r.uuid,
+        direction: isOutgoing ? "outgoing" : "incoming",
+        peerId: peer.id,
+        peerUuid: peer.uuid,
+        peerNickname: peer.nickname ?? "Unknown",
+        peerAvatar: peer.avatarUrl,
+        peerIsOnline: Boolean(peer.isOnline),
+        peerLastSeenAt: peer.lastSeenAt ?? null,
+        peerIsFemale: !isOutgoing,
+        startTime: r.startTime,
+        endTime: r.endTime,
+        durationSeconds: r.durationSeconds,
+        billedMinutes: r.billedMinutes,
+        amount: isOutgoing
+          ? r.amountDeducted.toFixed(2)
+          : r.amountEarned.toFixed(2),
+        status: r.status,
+        myRating: myRating?.rating ?? null,
+        myRatingId: myRating?.id ?? null,
+      };
+    });
+
+    return {
+      calls,
+      total,
+      limit: take,
+      offset: skip,
+      hasMore: skip + calls.length < total,
+    };
   }
 }

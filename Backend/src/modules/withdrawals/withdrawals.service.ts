@@ -1,176 +1,214 @@
-// src/modules/withdrawals/withdrawals.service.ts
+import { Prisma } from "@prisma/client";
 import { v4 as uuidv4 } from "uuid";
-import { pool } from "../../config/database.js";
-import { WithdrawalModel } from "../../models/withdrawal.model.js";
-import { UserModel } from "../../models/user.model.js";
-import { WalletModel } from "../../models/wallet.model.js";
-import { AdminModel } from "../../models/admin.model.js";
-import { AppError } from "../../middleware/error.middleware.js";
+import { prisma } from "../../config/prisma.js";
+import { AppError } from "../../shared/errors.js";
+import { WalletService } from "../wallet/wallet.service.js";
+
+const MIN_WITHDRAWAL_INR = 100.0;
+const WITHDRAWAL_TAX_RATE = 0.025;
 
 export class WithdrawalsService {
-  /**
-   * Minimum ₹100, 2.5% tax deducted, net credited on admin offline execution.
-   */
-  public static async requestWithdrawal(
+  static async requestWithdrawal(
     userId: number,
-    amountInput: number,
+    amount: number,
     upiId: string,
-    idempotencyKey: string,
+    idempotencyKey?: string,
   ) {
-    if (amountInput < 100.0) {
+    const user = await prisma.user.findFirst({
+      where: { id: userId, deletedAt: null },
+    });
+    if (!user) {
+      throw new AppError(404, "USER_NOT_FOUND", "User not found.");
+    }
+    if (user.gender !== "female") {
       throw new AppError(
-        400,
-        "MINIMUM_WITHDRAWAL_LIMIT",
-        "Minimum withdrawal threshold is ₹100.00.",
+        403,
+        "COMPANIONS_ONLY",
+        "Only verified female companions can request withdrawals.",
       );
     }
 
-    const requestedAmount = Math.round(amountInput * 100) / 100;
-    const taxAmount = Math.round(requestedAmount * 0.025 * 100) / 100; // 2.5%
-    const netAmount = Math.round((requestedAmount - taxAmount) * 100) / 100;
+    const requestedAmount = Number(Number(amount).toFixed(2));
+    if (requestedAmount < MIN_WITHDRAWAL_INR) {
+      throw new AppError(
+        400,
+        "BELOW_MINIMUM",
+        `Minimum withdrawal is ₹${MIN_WITHDRAWAL_INR.toFixed(2)}.`,
+      );
+    }
+    if (Number(user.walletBalance) < requestedAmount) {
+      throw new AppError(
+        400,
+        "INSUFFICIENT_BALANCE",
+        "Insufficient wallet balance for withdrawal.",
+      );
+    }
 
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
+    const taxAmount = Number((requestedAmount * WITHDRAWAL_TAX_RATE).toFixed(2));
+    const netAmount = Number((requestedAmount - taxAmount).toFixed(2));
+    const withdrawalUuid = uuidv4();
+    const key = idempotencyKey || `wd:${userId}:${withdrawalUuid}`;
 
-      const user = await UserModel.lockById(conn, userId);
-      if (!user)
-        throw new AppError(404, "USER_NOT_FOUND", "User record missing.");
-      if (user.gender !== "female")
-        throw new AppError(
-          403,
-          "COMPANION_ONLY",
-          "Withdrawals restricted to companions.",
-        );
-
-      const currentBalance = parseFloat(user.wallet_balance);
-      if (currentBalance < requestedAmount) {
-        throw new AppError(
-          400,
-          "INSUFFICIENT_FUNDS",
-          "Insufficient balance for requested withdrawal amount.",
-        );
-      }
-
-      const nextBalance =
-        Math.round((currentBalance - requestedAmount) * 100) / 100;
-      const withdrawalUuid = uuidv4();
-
-      const withdrawalId = await WithdrawalModel.create(conn, {
-        uuid: withdrawalUuid,
-        userId,
-        requestedAmount: requestedAmount.toFixed(2),
-        taxAmount: taxAmount.toFixed(2),
-        netAmount: netAmount.toFixed(2),
-        payoutUpiId: upiId,
-        idempotencyKey,
+    const withdrawal = await prisma.$transaction(async (tx) => {
+      const created = await tx.withdrawal.create({
+        data: {
+          uuid: withdrawalUuid,
+          userId,
+          requestedAmount: new Prisma.Decimal(requestedAmount.toFixed(2)),
+          taxAmount: new Prisma.Decimal(taxAmount.toFixed(2)),
+          netAmount: new Prisma.Decimal(netAmount.toFixed(2)),
+          payoutMethod: "upi",
+          payoutUpiId: upiId.trim(),
+          status: "pending",
+          idempotencyKey: key,
+        },
       });
 
-      // Deduct funds immediately into platform escrow reservation
-      await WalletModel.insertLedger(conn, {
-        uuid: uuidv4(),
+      await WalletService.mutateBalance(tx, {
         userId,
         type: "withdrawal",
         direction: "debit",
-        amount: requestedAmount.toFixed(2),
-        balanceBefore: currentBalance.toFixed(2),
-        balanceAfter: nextBalance.toFixed(2),
+        amount: requestedAmount,
         referenceType: "withdrawal",
-        referenceId: withdrawalId,
-        idempotencyKey: `reserve:${withdrawalUuid}`,
+        referenceId: created.id,
+        referenceUuid: created.uuid,
+        idempotencyKey: `wd_debit:${created.uuid}`,
+        metadata: {
+          upiId: created.payoutUpiId,
+          taxAmount: taxAmount.toFixed(2),
+          netAmount: netAmount.toFixed(2),
+        },
       });
 
-      await UserModel.updateBalance(conn, userId, nextBalance.toFixed(2));
-      await conn.commit();
+      return created;
+    });
 
-      return {
-        withdrawalUuid,
-        requestedAmount,
-        taxAmount,
-        netAmount,
-        status: "pending",
-      };
-    } catch (err) {
-      await conn.rollback();
-      throw err;
-    } finally {
-      conn.release();
-    }
+    return {
+      id: withdrawal.id,
+      uuid: withdrawal.uuid,
+      requestedAmount: withdrawal.requestedAmount.toFixed(2),
+      taxAmount: withdrawal.taxAmount.toFixed(2),
+      netAmount: withdrawal.netAmount.toFixed(2),
+      payoutMethod: withdrawal.payoutMethod,
+      payoutUpiId: withdrawal.payoutUpiId,
+      status: withdrawal.status,
+      createdAt: withdrawal.createdAt,
+    };
   }
 
-  public static async settleWithdrawal(
+  static async getUserHistory(userId: number, limit = 20, offset = 0) {
+    const take = Math.min(Math.max(limit, 1), 100);
+    const skip = Math.max(offset, 0);
+
+    const [rows, total] = await Promise.all([
+      prisma.withdrawal.findMany({
+        where: { userId },
+        orderBy: { createdAt: "desc" },
+        take,
+        skip,
+      }),
+      prisma.withdrawal.count({ where: { userId } }),
+    ]);
+
+    return {
+      withdrawals: rows.map((r) => ({
+        id: r.id,
+        uuid: r.uuid,
+        requestedAmount: r.requestedAmount.toFixed(2),
+        taxAmount: r.taxAmount.toFixed(2),
+        netAmount: r.netAmount.toFixed(2),
+        payoutMethod: r.payoutMethod,
+        payoutUpiId: r.payoutUpiId,
+        status: r.status,
+        processedAt: r.processedAt,
+        adminNote: r.adminNote,
+        createdAt: r.createdAt,
+      })),
+      total,
+    };
+  }
+
+  static async settleWithdrawal(
     adminId: number,
     withdrawalId: number,
-    action: "paid" | "rejected",
+    action: "paid" | "rejected" | "approve" | "reject",
     note?: string,
   ) {
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
+    const normalizedAction =
+      action === "approve" ? "paid" : action === "reject" ? "rejected" : action;
+    if (normalizedAction !== "paid" && normalizedAction !== "rejected") {
+      throw new AppError(
+        400,
+        "INVALID_ACTION",
+        "Action must be 'paid' or 'rejected'.",
+      );
+    }
 
-      const record = await WithdrawalModel.lockById(conn, withdrawalId);
-      if (!record || record.status !== "pending") {
-        throw new AppError(
-          400,
-          "INVALID_WITHDRAWAL_STATE",
-          "Withdrawal request already finalized or does not exist.",
-        );
-      }
+    const withdrawal = await prisma.withdrawal.findUnique({
+      where: { id: withdrawalId },
+    });
+    if (!withdrawal) {
+      throw new AppError(404, "WITHDRAWAL_NOT_FOUND", "Withdrawal not found.");
+    }
+    if (withdrawal.status !== "pending") {
+      throw new AppError(
+        409,
+        "ALREADY_PROCESSED",
+        `Withdrawal is already '${withdrawal.status}'.`,
+      );
+    }
 
-      if (action === "paid") {
-        await WithdrawalModel.updateSettled(
-          conn,
-          record.id,
-          "paid",
-          adminId,
-          note,
-        );
-      } else {
-        // Refund locked amount back to user's wallet
-        const user = await UserModel.lockById(conn, record.user_id);
-        const curBal = parseFloat(user!.wallet_balance);
-        const refundAmt = parseFloat(record.requested_amount);
-        const nextBal = Math.round((curBal + refundAmt) * 100) / 100;
-
-        await WalletModel.insertLedger(conn, {
-          uuid: uuidv4(),
-          userId: record.user_id,
-          type: "withdrawal_refund",
-          direction: "credit",
-          amount: refundAmt.toFixed(2),
-          balanceBefore: curBal.toFixed(2),
-          balanceAfter: nextBal.toFixed(2),
-          referenceType: "withdrawal",
-          referenceId: record.id,
-          idempotencyKey: `refund:withdrawal:${record.uuid}`,
-        });
-
-        await UserModel.updateBalance(conn, record.user_id, nextBal.toFixed(2));
-        await WithdrawalModel.updateSettled(
-          conn,
-          record.id,
-          "rejected",
-          adminId,
-          note,
-        );
-      }
-
-      await AdminModel.insertAuditLog({
-        adminId,
-        action: `withdrawal.${action}`,
-        entityType: "withdrawal",
-        entityId: String(record.id),
-        beforeState: { status: record.status },
-        afterState: { status: action, note },
+    await prisma.$transaction(async (tx) => {
+      await tx.withdrawal.update({
+        where: { id: withdrawal.id },
+        data: {
+          status: normalizedAction,
+          processedBy: adminId,
+          processedAt: new Date(),
+          adminNote: note?.trim() || null,
+        },
       });
 
-      await conn.commit();
-      return { id: record.id, status: action };
-    } catch (err) {
-      await conn.rollback();
-      throw err;
-    } finally {
-      conn.release();
-    }
+      if (normalizedAction === "rejected") {
+        await WalletService.mutateBalance(tx, {
+          userId: withdrawal.userId,
+          type: "withdrawal_refund",
+          direction: "credit",
+          amount: Number(withdrawal.requestedAmount),
+          referenceType: "withdrawal",
+          referenceId: withdrawal.id,
+          referenceUuid: withdrawal.uuid,
+          idempotencyKey: `wd_refund:${withdrawal.uuid}`,
+          metadata: {
+            reason: note?.trim() || "Withdrawal rejected by admin",
+            processedBy: adminId,
+          },
+        });
+      }
+
+      await tx.adminAuditLog.create({
+        data: {
+          adminId,
+          action:
+            normalizedAction === "paid"
+              ? "WITHDRAWAL_PAID"
+              : "WITHDRAWAL_REJECTED",
+          entityType: "withdrawal",
+          entityId: String(withdrawal.id),
+          beforeState: { status: "pending" },
+          afterState: {
+            status: normalizedAction,
+            requestedAmount: withdrawal.requestedAmount.toFixed(2),
+            netAmount: withdrawal.netAmount.toFixed(2),
+            note: note?.trim() || null,
+          },
+        },
+      });
+    });
+
+    return {
+      id: withdrawal.id,
+      status: normalizedAction,
+    };
   }
 }

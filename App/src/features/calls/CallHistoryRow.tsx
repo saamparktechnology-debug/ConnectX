@@ -17,36 +17,38 @@ type Props = {
   showNotify?: boolean;
 };
 
+function formatDurationHuman(totalSeconds: number): string {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
+function formatActiveAgo(iso?: string | null): string {
+  if (!iso) return "Recently active";
+  const diffMs = Math.max(0, Date.now() - new Date(iso).getTime());
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 1) return "Active just now";
+  if (mins < 60) return `Active ${mins} minute${mins === 1 ? "" : "s"} ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `Active ${hrs} hour${hrs === 1 ? "" : "s"} ago`;
+  const days = Math.floor(hrs / 24);
+  return `Active ${days} day${days === 1 ? "" : "s"} ago`;
+}
+
 export function CallHistoryRow({ call, onPress, showNotify }: Props) {
-  const { colors, spacing } = useTheme();
+  const { colors, activeScheme } = useTheme();
   const router = useRouter();
   const viewer = useAuthStore((s) => s.user);
   const startOutgoing = useCallStore((s) => s.startOutgoing);
 
-  const isOutgoing = call.direction === "outgoing";
-  const isMissed = !isOutgoing && call.durationSeconds === 0;
-
-  const iconName = isMissed
-    ? "call-outline"
-    : isOutgoing
-      ? "arrow-up-circle-outline"
-      : "arrow-down-circle-outline";
-  const iconColor = isMissed
-    ? colors.danger
-    : isOutgoing
-      ? colors.textMuted
-      : colors.success;
-
+  const isDark = activeScheme === "dark";
   const date = new Date(call.startTime);
-  const dateStr = date.toLocaleString("en-IN", {
-    day: "2-digit",
-    month: "short",
-    hour: "2-digit",
+  const timeStr = date.toLocaleTimeString("en-IN", {
+    hour: "numeric",
     minute: "2-digit",
+    hour12: true,
   });
-  const minutes = Math.floor(call.durationSeconds / 60);
-  const seconds = call.durationSeconds % 60;
-  const durationStr = `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  const durationStr = formatDurationHuman(call.durationSeconds);
 
   const notify = useMutation({
     mutationFn: async () => {
@@ -84,158 +86,201 @@ export function CallHistoryRow({ call, onPress, showNotify }: Props) {
   });
 
   const showCallNow = viewer?.gender === "male" && Boolean(call.peerUuid);
+  const isOnline = Boolean(call.peerIsOnline);
 
   return (
     <Pressable
       onPress={onPress}
       style={({ pressed }) => [
-        styles.row,
+        styles.card,
         {
-          paddingVertical: spacing.md,
-          borderBottomColor: colors.divider,
-          backgroundColor: pressed ? colors.surfacePressed : "transparent",
+          backgroundColor: isDark ? colors.surface : "#FFFFFF",
+          borderColor: isDark ? colors.border : "rgba(15, 23, 42, 0.04)",
+          opacity: pressed ? 0.94 : 1,
         },
       ]}
     >
-      <View>
-        <Avatar uri={call.peerAvatar} name={call.peerNickname} size={48} />
-        {call.peerIsOnline ? (
-          <View
-            style={[
-              styles.onlineDot,
-              {
-                backgroundColor: colors.online,
-                borderColor: colors.surface,
-              },
-            ]}
-          />
-        ) : null}
+      {/* Left Avatar + Status Dot + Status Pill */}
+      <View style={styles.avatarWrap}>
+        <Avatar uri={call.peerAvatar} name={call.peerNickname} size={52} />
+        <View
+          style={[
+            styles.statusDot,
+            {
+              backgroundColor: isOnline ? "#22C55E" : "#9CA3AF",
+              borderColor: isDark ? colors.surface : "#FFFFFF",
+            },
+          ]}
+        />
+        <View
+          style={[
+            styles.statusPill,
+            {
+              backgroundColor: isDark ? colors.surfaceRaised : "#FFFFFF",
+              borderColor: isOnline
+                ? "#86EFAC"
+                : isDark
+                  ? colors.border
+                  : "#E5E7EB",
+            },
+          ]}
+        >
+          <Text
+            style={{
+              fontSize: 10,
+              fontWeight: "600",
+              color: isOnline ? "#16A34A" : "#8E939E",
+              lineHeight: 12,
+            }}
+          >
+            {isOnline ? "Online" : "Offline"}
+          </Text>
+        </View>
       </View>
 
-      <View style={{ flex: 1, marginLeft: spacing.md }}>
+      {/* Center Details */}
+      <View style={styles.center}>
         <Text
-          variant="bodyStrong"
           numberOfLines={1}
-          color={isMissed ? "danger" : "textPrimary"}
+          style={{
+            fontSize: 16,
+            fontWeight: "800",
+            color: colors.textPrimary,
+          }}
         >
           {call.peerNickname}
         </Text>
 
-        <View
-          style={{ flexDirection: "row", alignItems: "center", marginTop: 4 }}
+        <Text
+          numberOfLines={1}
+          style={{
+            fontSize: 13,
+            fontWeight: "500",
+            color: isDark ? colors.textSecondary : "#374151",
+            marginTop: 2,
+          }}
         >
-          <Ionicons name={iconName} size={12} color={iconColor} />
-          <Text variant="small" color="textMuted" style={{ marginLeft: 4 }}>
-            {dateStr} · {durationStr}
-          </Text>
-          {showCallNow ? (
-            <>
-              <View
-                style={{
-                  width: 3,
-                  height: 3,
-                  borderRadius: 1.5,
-                  backgroundColor: colors.textMuted,
-                  marginHorizontal: spacing.sm,
-                }}
-              />
-              <Text
-                variant="small"
-                color={call.peerIsOnline ? "success" : "textMuted"}
-              >
-                {call.peerIsOnline ? "Online" : "Offline"}
-              </Text>
-            </>
-          ) : null}
-        </View>
-      </View>
-
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 10,
-        }}
-      >
-        <Text variant="small" color="textMuted">
-          {isMissed ? "No answer" : `${call.billedMinutes} min`}
+          {durationStr} · {timeStr}
         </Text>
 
-        {showCallNow ? (
-          <Pressable
-            onPress={(e) => {
-              e.stopPropagation?.();
-              if (callBack.isPending) return;
-              if (!call.peerIsOnline) {
-                showToast("Companion is offline right now", "warning");
-                return;
-              }
-              callBack.mutate();
-            }}
-            hitSlop={8}
-            disabled={callBack.isPending}
-            style={{
-              width: 38,
-              height: 38,
-              borderRadius: 19,
-              backgroundColor: call.peerIsOnline
-                ? colors.primary
-                : colors.surfaceRaised,
-              alignItems: "center",
-              justifyContent: "center",
-              opacity: callBack.isPending ? 0.5 : 1,
-            }}
-          >
-            <Ionicons
-              name="call"
-              size={18}
-              color={call.peerIsOnline ? "#FFFFFF" : colors.textMuted}
-            />
-          </Pressable>
-        ) : null}
-
-        {showNotify ? (
-          <Pressable
-            onPress={(e) => {
-              e.stopPropagation?.();
-              if (!notify.isPending) notify.mutate();
-            }}
-            hitSlop={8}
-            style={{
-              width: 34,
-              height: 34,
-              borderRadius: 17,
-              backgroundColor: colors.primarySoft,
-              alignItems: "center",
-              justifyContent: "center",
-              opacity: notify.isPending ? 0.5 : 1,
-            }}
-          >
-            <Ionicons
-              name="megaphone-outline"
-              size={16}
-              color={colors.primary}
-            />
-          </Pressable>
-        ) : null}
+        <Text
+          numberOfLines={1}
+          style={{
+            fontSize: 12,
+            fontWeight: "500",
+            color: isOnline ? "#16A34A" : colors.textMuted,
+            marginTop: 2,
+          }}
+        >
+          {isOnline
+            ? "Online now"
+            : formatActiveAgo(call.peerLastSeenAt ?? call.endTime)}
+        </Text>
       </View>
+
+      {/* Right Circular Action Button */}
+      {showCallNow ? (
+        <Pressable
+          onPress={(e) => {
+            e.stopPropagation?.();
+            if (callBack.isPending) return;
+            if (!isOnline) {
+              showToast("Companion is offline right now", "warning");
+              return;
+            }
+            callBack.mutate();
+          }}
+          hitSlop={8}
+          disabled={callBack.isPending}
+          style={[
+            styles.callCircle,
+            {
+              backgroundColor: isOnline
+                ? "#4673F6"
+                : isDark
+                  ? colors.surfaceRaised
+                  : "#B0B4BC",
+              opacity: callBack.isPending ? 0.55 : 1,
+            },
+          ]}
+        >
+          <Ionicons name="call-outline" size={22} color="#FFFFFF" />
+        </Pressable>
+      ) : showNotify ? (
+        <Pressable
+          onPress={(e) => {
+            e.stopPropagation?.();
+            if (!notify.isPending) notify.mutate();
+          }}
+          hitSlop={8}
+          style={[
+            styles.callCircle,
+            {
+              backgroundColor: colors.primarySoft,
+              opacity: notify.isPending ? 0.55 : 1,
+            },
+          ]}
+        >
+          <Ionicons
+            name="megaphone-outline"
+            size={20}
+            color={colors.primary}
+          />
+        </Pressable>
+      ) : null}
     </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
-  row: {
+  card: {
     flexDirection: "row",
     alignItems: "center",
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    marginHorizontal: 16,
+    marginBottom: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 14,
+    borderRadius: 20,
+    borderWidth: 1,
+    shadowColor: "#1E293B",
+    shadowOpacity: 0.05,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 2,
   },
-  onlineDot: {
+  avatarWrap: {
+    width: 56,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingBottom: 6,
+  },
+  statusDot: {
+    position: "absolute",
+    top: 2,
+    right: 2,
+    width: 13,
+    height: 13,
+    borderRadius: 6.5,
+    borderWidth: 2,
+  },
+  statusPill: {
     position: "absolute",
     bottom: 0,
-    right: 0,
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    borderWidth: 2,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  center: {
+    flex: 1,
+    marginLeft: 14,
+    marginRight: 10,
+  },
+  callCircle: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    alignItems: "center",
+    justifyContent: "center",
   },
 });

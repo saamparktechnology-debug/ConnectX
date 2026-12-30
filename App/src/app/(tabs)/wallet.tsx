@@ -1,18 +1,6 @@
-//src\app\(tabs)\wallet.tsx
-// LOGIC PRESERVED:
-//   - useBalance, useWalletHistory, useWithdrawalHistory, useFocusEffect
-//   - refresh() calls all three refetches
-//   - isFemale branching for Recharge vs Withdraw
-//   - Withdrawal transactions show StatusBadge (pending/paid/rejected/failed)
-//   - gender-specific labels ("Earnings" vs "Wallet")
-//   - empty state, loading state
-// VISUAL CHANGES:
-//   - blue balance text
-//   - cleaner card layout
-//   - pink filter chips matching reference
-
 import type { WithdrawalStatus } from "@/api/withdrawals";
 import { useAuthStore } from "@/auth/authStore";
+import { WalletRechargeView } from "@/features/recharge/WalletRechargeView";
 import { TransactionRow } from "@/features/wallet/TransactionRow";
 import { useBalance } from "@/features/wallet/useBalance";
 import { useWalletHistory } from "@/features/wallet/useWalletHistory";
@@ -20,20 +8,33 @@ import { useWithdrawalHistory } from "@/features/wallet/useWithdrawalHistory";
 import { formatMoney } from "@/lib/format";
 import { useTheme } from "@/theme";
 import { Button, Card, Screen, Text } from "@/ui";
+import { Ionicons } from "@expo/vector-icons";
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useMemo } from "react";
 import {
   ActivityIndicator,
   FlatList,
+  Pressable,
   RefreshControl,
+  StyleSheet,
   View,
 } from "react-native";
 
 export default function WalletScreen() {
-  const router = useRouter();
-  const { spacing, colors } = useTheme();
   const user = useAuthStore((s) => s.user);
   const isFemale = user?.gender === "female";
+
+  if (!isFemale) {
+    return <WalletRechargeView showBack={false} />;
+  }
+
+  return <FemaleEarningsScreen />;
+}
+
+function FemaleEarningsScreen() {
+  const router = useRouter();
+  const { spacing, colors, activeScheme } = useTheme();
+  const isDark = activeScheme === "dark";
 
   const {
     data: balance,
@@ -78,61 +79,84 @@ export default function WalletScreen() {
   };
 
   return (
-    <Screen>
-      <View style={{ paddingTop: spacing.lg, marginBottom: spacing.lg }}>
-        <Text variant="h1">{isFemale ? "Earnings" : "Wallet"}</Text>
+    <Screen padded={false}>
+      <View style={styles.topBar}>
+        <Text
+          style={{
+            fontSize: 21,
+            fontWeight: "800",
+            color: colors.textPrimary,
+            flex: 1,
+          }}
+        >
+          Earnings
+        </Text>
+        <Pressable
+          onPress={() => router.push("/withdraw/history" as never)}
+          style={[
+            styles.txnPill,
+            {
+              borderColor: "#4673F6",
+              backgroundColor: isDark
+                ? "rgba(70, 115, 246, 0.14)"
+                : "rgba(255, 255, 255, 0.75)",
+            },
+          ]}
+        >
+          <Ionicons name="receipt-outline" size={14} color="#4673F6" />
+          <Text
+            style={{
+              color: "#4673F6",
+              fontSize: 13,
+              fontWeight: "700",
+              marginLeft: 6,
+            }}
+          >
+            Withdrawals
+          </Text>
+        </Pressable>
       </View>
 
-      {/* Balance card */}
-      <Card style={{ marginBottom: spacing.lg }}>
+      <View
+        style={[
+          styles.balanceCard,
+          {
+            backgroundColor: isDark ? colors.surface : "#FFFFFF",
+            borderColor: isDark ? colors.border : "rgba(15, 23, 42, 0.05)",
+          },
+        ]}
+      >
         <Text variant="caption" color="textSecondary">
           Available balance
         </Text>
 
         {loadingBalance ? (
           <ActivityIndicator
-            color={colors.primary}
+            color="#4673F6"
             style={{ marginTop: spacing.md }}
           />
         ) : (
           <Text
             variant="display"
-            style={{ marginTop: spacing.xs, color: colors.primary }}
+            style={{ marginTop: spacing.xs, color: "#4673F6" }}
           >
             {formatMoney(balance?.balance ?? "0")}
           </Text>
         )}
 
         <View style={{ marginTop: spacing.lg }}>
-          {isFemale ? (
-            <Button
-              label="Withdraw"
-              variant="rose"
-              onPress={() => router.push("/withdraw/request" as never)}
-            />
-          ) : (
-            <Button
-              label="Recharge"
-              variant="rose"
-              onPress={() => router.push("/recharge/amount" as never)}
-            />
-          )}
+          <Button
+            label="Withdraw to UPI"
+            variant="rose"
+            onPress={() => router.push("/withdraw/request" as never)}
+          />
         </View>
+      </View>
 
-        {isFemale ? (
-          <View style={{ marginTop: spacing.md, alignItems: "center" }}>
-            <Text
-              variant="caption"
-              color="primary"
-              onPress={() => router.push("/withdraw/history" as never)}
-            >
-              View withdrawal history
-            </Text>
-          </View>
-        ) : null}
-      </Card>
-
-      <Text variant="h3" style={{ marginBottom: spacing.md }}>
+      <Text
+        variant="h3"
+        style={{ marginHorizontal: 16, marginBottom: spacing.md }}
+      >
         Recent activity
       </Text>
 
@@ -150,7 +174,12 @@ export default function WalletScreen() {
                 ? (statusById.get(item.reference_id) ?? null)
                 : null;
             return (
-              <TransactionRow txn={item} withdrawalStatus={withdrawalStatus} />
+              <View style={{ paddingHorizontal: 16 }}>
+                <TransactionRow
+                  txn={item}
+                  withdrawalStatus={withdrawalStatus}
+                />
+              </View>
             );
           }}
           contentContainerStyle={{ paddingBottom: spacing["3xl"] }}
@@ -164,18 +193,18 @@ export default function WalletScreen() {
             />
           }
           ListEmptyComponent={
-            <Card>
-              <Text variant="bodyStrong">No transactions yet</Text>
-              <Text
-                variant="caption"
-                color="textSecondary"
-                style={{ marginTop: spacing.xs }}
-              >
-                {isFemale
-                  ? "Calls you receive will show up here."
-                  : "Recharge your wallet to start calling."}
-              </Text>
-            </Card>
+            <View style={{ paddingHorizontal: 16 }}>
+              <Card>
+                <Text variant="bodyStrong">No transactions yet</Text>
+                <Text
+                  variant="caption"
+                  color="textSecondary"
+                  style={{ marginTop: spacing.xs }}
+                >
+                  Calls you receive and bonuses will show up here.
+                </Text>
+              </Card>
+            </View>
           }
           showsVerticalScrollIndicator={false}
         />
@@ -183,3 +212,33 @@ export default function WalletScreen() {
     </Screen>
   );
 }
+
+const styles = StyleSheet.create({
+  topBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 16,
+    paddingTop: 10,
+    paddingBottom: 14,
+  },
+  txnPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1.2,
+  },
+  balanceCard: {
+    marginHorizontal: 16,
+    marginBottom: 18,
+    borderRadius: 20,
+    padding: 18,
+    borderWidth: 1,
+    shadowColor: "#1E293B",
+    shadowOpacity: 0.05,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 2,
+  },
+});

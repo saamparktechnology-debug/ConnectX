@@ -1,15 +1,20 @@
 {
   "name": "connect24x-backend",
-  "version": "1.0.0",
-  "description": "Connect24x Voice Calling & Companion Backend Core",
-  "main": "dist/index.js",
+  "version": "2.0.0",
+  "description": "ConnectX Voice Calling & Companion Platform Backend (Prisma + Modular TypeScript)",
+  "main": "dist/server.js",
   "scripts": {
-    "build": "tsc",
-    "start": "node dist/index.js",
-    "dev": "tsx watch src/index.ts",
+    "build": "prisma generate && tsc",
+    "start": "node dist/server.js",
+    "dev": "tsx watch src/server.ts",
+    "prisma:generate": "prisma generate",
+    "prisma:push": "prisma db push",
+    "prisma:migrate": "prisma migrate deploy",
+    "seed:admin": "tsx prisma/seed.ts",
     "lint": "eslint src/**/*.ts"
   },
   "dependencies": {
+    "@prisma/client": "^6.6.0",
     "axios": "^1.7.9",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.6",
@@ -20,9 +25,6 @@
     "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.2",
     "multer": "^2.4.0",
-    "mysql2": "^3.12.0",
-    "nodemailer": "^10.0.16",
-    "nodemon": "^3.1.14",
     "pino": "^9.6.0",
     "pino-pretty": "^13.0.0",
     "socket.io": "^4.8.4",
@@ -38,6 +40,7 @@
     "@types/node": "^22.10.7",
     "@types/socket.io": "^3.0.1",
     "@types/uuid": "^10.0.0",
+    "prisma": "^6.6.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3"
   }

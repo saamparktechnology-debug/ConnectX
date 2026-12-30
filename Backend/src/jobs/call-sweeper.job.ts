@@ -1,125 +1,99 @@
-// src/jobs/call-sweeper.job.ts
-import { CallModel } from "../models/call.model.js";
-import { UserModel } from "../models/user.model.js";
-import { CallsService } from "../modules/calls/calls.service.js";
-import {
-  clearCallHeartbeats,
-  emitToUser,
-  getCallLastHeartbeat,
-  isUserConnected,
-} from "../socket/socket.server.js";
-import { logger } from "../utils/logger.util.js";
+import { prisma } from "../config/prisma.js";
+import { CallsService, CALLER_RATE_PER_MIN } from "../modules/calls/calls.service.js";
+import { emitToUser, getLastHeartbeat } from "../socket/socket.server.js";
+import { logger } from "../shared/logger.js";
 
-// Allow 20s after accept for both peers to join the call screen and send their first heartbeat
-const CALL_STARTUP_GRACE_MS = 20_000;
-// End call if either participant stops heartbeating / disconnects for > 20s
+const SWEEP_INTERVAL_MS = 5000;
+const HEARTBEAT_GRACE_MS = 20_000;
 const HEARTBEAT_TIMEOUT_MS = 20_000;
+const LOW_BALANCE_WARNING_INR = 6.0;
 
-function isParticipantAlive(
-  sessionUuid: string,
-  userId: number,
-  now: number,
-): boolean {
-  const lastHeartbeat = getCallLastHeartbeat(sessionUuid, userId);
-  if (lastHeartbeat !== null) {
-    return now - lastHeartbeat <= HEARTBEAT_TIMEOUT_MS;
+let sweeperTimer: NodeJS.Timeout | null = null;
+const warnedCalls = new Set<string>();
+
+async function sweepOnce(): Promise<void> {
+  const now = new Date();
+  const nowMs = now.getTime();
+
+  // 1. Expire ringing calls past expiresAt
+  const expiredRinging = await prisma.callSession.findMany({
+    where: {
+      status: { in: ["initiated", "ringing"] },
+      expiresAt: { lte: now },
+    },
+    select: { uuid: true },
+  });
+
+  for (const call of expiredRinging) {
+    await CallsService.endCall(call.uuid, "ring_timeout").catch(() => {});
   }
-  // Backward compatibility for older app builds that do not send call:heartbeat yet
-  return isUserConnected(userId);
+
+  // 2. Monitor accepted calls for dead heartbeats and exhausted balance
+  const activeCalls = await prisma.callSession.findMany({
+    where: { status: "accepted" },
+    include: {
+      caller: { select: { id: true, walletBalance: true } },
+    },
+  });
+
+  for (const call of activeCalls) {
+    if (!call.acceptedAt) continue;
+    const elapsedMs = nowMs - call.acceptedAt.getTime();
+
+    // Heartbeat check after initial grace period
+    if (elapsedMs > HEARTBEAT_GRACE_MS) {
+      const callerHb = getLastHeartbeat(call.uuid, call.callerId);
+      const receiverHb = call.receiverId
+        ? getLastHeartbeat(call.uuid, call.receiverId)
+        : undefined;
+
+      const callerStale = !callerHb || nowMs - callerHb > HEARTBEAT_TIMEOUT_MS;
+      const receiverStale =
+        Boolean(call.receiverId) &&
+        (!receiverHb || nowMs - receiverHb > HEARTBEAT_TIMEOUT_MS);
+
+      if (callerStale && receiverStale) {
+        await CallsService.endCall(call.uuid, "heartbeat_timeout").catch(() => {});
+        warnedCalls.delete(call.uuid);
+        continue;
+      }
+    }
+
+    // Balance check
+    const elapsedMinutes = Math.ceil(Math.max(1, elapsedMs / 1000) / 60);
+    const projectedCost = elapsedMinutes * CALLER_RATE_PER_MIN;
+    const balance = Number(call.caller.walletBalance);
+    const remaining = balance - projectedCost;
+
+    if (remaining <= 0) {
+      await CallsService.endCall(call.uuid, "balance_exhausted").catch(() => {});
+      warnedCalls.delete(call.uuid);
+      continue;
+    }
+
+    if (remaining < LOW_BALANCE_WARNING_INR && !warnedCalls.has(call.uuid)) {
+      warnedCalls.add(call.uuid);
+      emitToUser(call.callerId, "call:low-balance", {
+        callUuid: call.uuid,
+        remainingBalance: remaining.toFixed(2),
+      });
+    }
+  }
 }
 
-export function startCallSweeperDaemon(): void {
-  setInterval(async () => {
-    try {
-      // 1. Sweep expired incoming calls (> 60 seconds)
-      const expired = await CallModel.findExpiredInitiated(25);
-      for (const session of expired) {
-        await CallsService.endCall(session.uuid, "network_drop");
-        logger.info(
-          { sessionUuid: session.uuid },
-          "Swept expired unanswered call session to missed/completed",
-        );
-      }
+export function startCallSweeperJob(): void {
+  if (sweeperTimer) return;
+  sweeperTimer = setInterval(() => {
+    sweepOnce().catch((err) => {
+      logger.warn({ err }, "[CallSweeper] Sweep cycle failed");
+    });
+  }, SWEEP_INTERVAL_MS);
+  logger.info("[CallSweeper] Started (5s interval)");
+}
 
-      // 2. Monitor ongoing active calls for dead peers & balance depletion
-      const ongoing = await CallModel.findActiveOngoingSessions();
-      const now = Date.now();
-
-      for (const call of ongoing) {
-        const acceptedAtMs = new Date(call.accepted_at).getTime();
-        const callAgeMs = now - acceptedAtMs;
-
-        // 2a. Dead-peer / force-closed app detection
-        if (callAgeMs >= CALL_STARTUP_GRACE_MS) {
-          const callerAlive = isParticipantAlive(call.uuid, call.caller_id, now);
-          const receiverAlive = isParticipantAlive(
-            call.uuid,
-            call.receiver_id,
-            now,
-          );
-
-          if (!callerAlive || !receiverAlive) {
-            logger.warn(
-              {
-                sessionUuid: call.uuid,
-                callerId: call.caller_id,
-                receiverId: call.receiver_id,
-                callerAlive,
-                receiverAlive,
-              },
-              "Terminating active call: participant disconnected or heartbeat timed out",
-            );
-            await CallsService.endCall(call.uuid, "network_drop");
-            clearCallHeartbeats(call.uuid);
-            continue;
-          }
-        }
-
-        // 2b. Balance depletion check
-        const caller = await UserModel.findById(call.caller_id);
-        if (caller) {
-          const currentBal = parseFloat(caller.wallet_balance);
-          const elapsedSeconds = Math.floor(callAgeMs / 1000);
-          const currentMinutesBilled = Math.ceil(elapsedSeconds / 60);
-          const costAccrued = currentMinutesBilled * 3.0;
-
-          // Low balance warning: emit once per session when balance < 2 minutes' worth
-          const TWO_MINUTES_COST = 6.0;
-          if (
-            currentBal >= costAccrued &&
-            currentBal < costAccrued + TWO_MINUTES_COST
-          ) {
-            emitToUser(call.caller_id, "call:low-balance", {
-              sessionUuid: call.uuid,
-              balance: currentBal.toFixed(2),
-              remainingSeconds: Math.max(
-                0,
-                Math.floor((currentBal / 3.0) * 60),
-              ),
-            });
-          }
-
-          if (currentBal < costAccrued) {
-            logger.warn(
-              { sessionUuid: call.uuid, callerId: call.caller_id },
-              "Terminating active call: Balance depleted",
-            );
-            emitToUser(call.caller_id, "call:balance-exhausted", {
-              sessionUuid: call.uuid,
-            });
-            emitToUser(call.receiver_id, "call:balance-exhausted", {
-              sessionUuid: call.uuid,
-            });
-            await CallsService.endCall(call.uuid, "balance_exhausted");
-            clearCallHeartbeats(call.uuid);
-          }
-        }
-      }
-    } catch (err) {
-      logger.error(
-        { err },
-        "Error occurred inside call sweeper daemon execution",
-      );
-    }
-  }, 5000);
+export function stopCallSweeperJob(): void {
+  if (sweeperTimer) {
+    clearInterval(sweeperTimer);
+    sweeperTimer = null;
+  }
 }

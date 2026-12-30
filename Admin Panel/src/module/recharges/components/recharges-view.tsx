@@ -1,130 +1,307 @@
 "use client";
 
-import React, { useState } from "react";
-import { CreditCard, RefreshCw, AlertCircle, Search } from "lucide-react";
-import { useRecharges } from "../hooks/use-recharges";
-import { RechargesTable } from "./recharges-table";
-import { RechargeInspectModal } from "./recharge-inspect-modal";
-import { RechargeRecord } from "../types/type";
-import { RECHARGE_FILTER_TABS } from "../constants";
+import { useState, useCallback } from "react";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { CreditCard, CheckCircle2, Clock, AlertTriangle, RefreshCw } from "lucide-react";
+import { apiClient } from "@/lib/api";
+import { StatsGrid } from "@/components/common/StatsGrid";
+import { TableFilterBar } from "@/components/common/TableFilterBar";
+import { PaginationBar } from "@/components/common/PaginationBar";
+
+interface RechargeOrderRow {
+  id: number;
+  uuid: string;
+  user_id: number;
+  user_nickname: string;
+  user_phone: string;
+  base_amount: string;
+  tax_amount: string;
+  total_amount: string;
+  status: string;
+  pg_provider: string;
+  pg_txn_id: string | null;
+  created_at: string;
+}
+
+interface RechargesResponse {
+  orders: RechargeOrderRow[];
+  total: number;
+  limit: number;
+  offset: number;
+  stats: {
+    totalOrders: number;
+    successCount: number;
+    pendingCount: number;
+    failedCount: number;
+    totalGrossBase: string;
+    totalTaxCollected: string;
+    totalPayable: string;
+  };
+}
 
 export function RechargesView() {
-  const [status, setStatus] = useState("all");
+  const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
-  const [page, setPage] = useState(1);
-  const [selectedOrder, setSelectedOrder] = useState<RechargeRecord | null>(
-    null,
-  );
+  const [status, setStatus] = useState("all");
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  const [limit, setLimit] = useState(20);
+  const [offset, setOffset] = useState(0);
 
-  const {
-    orders,
-    total,
-    isLoading,
-    isError,
-    refetch,
-    reconcileOrder,
-    isReconciling,
-  } = useRecharges(status, search, page, 20);
+  const { data, isLoading, isError } = useQuery<RechargesResponse>({
+    queryKey: [
+      "admin",
+      "recharges",
+      search,
+      status,
+      fromDate,
+      toDate,
+      limit,
+      offset,
+    ],
+    queryFn: async () => {
+      const res = await apiClient.get<{
+        success: boolean;
+        data: RechargesResponse;
+      }>("/admin/recharges", {
+        params: {
+          search: search || undefined,
+          status: status !== "all" ? status : undefined,
+          fromDate: fromDate || undefined,
+          toDate: toDate || undefined,
+          limit,
+          offset,
+        },
+      });
+      return res.data.data;
+    },
+  });
 
-  const handleReconcile = async (orderId: number, note: string) => {
-    await reconcileOrder({ orderId, payload: { note } });
-  };
+  const reconcileMutation = useMutation({
+    mutationFn: async ({ id, note }: { id: number; note: string }) => {
+      await apiClient.post(`/admin/recharges/${id}/reconcile`, { note });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["admin", "recharges"] });
+    },
+  });
+
+  const handleReset = useCallback(() => {
+    setSearch("");
+    setStatus("all");
+    setFromDate("");
+    setToDate("");
+    setOffset(0);
+  }, []);
+
+  const stats = data?.stats;
+  const orders = data?.orders ?? [];
+  const total = data?.total ?? 0;
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border pb-5">
-        <div>
-          <div className="flex items-center gap-2">
-            <CreditCard className="h-5 w-5 text-primary" />
-            <h1 className="text-xl font-bold tracking-tight text-foreground">
-              PayU Recharges & Gateway Ledger
-            </h1>
-          </div>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Audit gateway payment attempts, verify SHA-512 signatures, and
-            reconcile dropped webhook orders.
-          </p>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => refetch()}
-          disabled={isLoading}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card text-xs font-medium text-foreground hover:bg-accent active:scale-95 transition-all self-start sm:self-auto disabled:opacity-50"
-        >
-          <RefreshCw
-            className={`h-3.5 w-3.5 ${isLoading ? "animate-spin" : ""}`}
-          />{" "}
-          Refresh
-        </button>
+    <div className="space-y-5">
+      <div className="border-b border-border pb-4">
+        <h1 className="text-xl font-bold tracking-tight text-foreground">
+          PayU Recharges Ledger
+        </h1>
+        <p className="mt-1 text-xs text-muted-foreground">
+          Audit gateway transactions, tax splits, and manually reconcile dropped
+          callbacks.
+        </p>
       </div>
 
-      {/* Filters Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        {/* Status Tabs */}
-        <div className="flex items-center gap-1 bg-muted/60 p-1 rounded-xl border border-border">
-          {RECHARGE_FILTER_TABS.map((tab) => (
-            <button
-              key={tab.value}
-              type="button"
-              onClick={() => {
-                setStatus(tab.value);
-                setPage(1);
-              }}
-              className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
-                status === tab.value
-                  ? "bg-primary text-white shadow-sm"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
+      <StatsGrid
+        isLoading={isLoading}
+        items={[
+          {
+            label: "Gross Base Recharged",
+            value: `₹${parseFloat(stats?.totalGrossBase || "0").toLocaleString("en-IN", { minimumFractionDigits: 2 })}`,
+            sublabel: `Total payable: ₹${parseFloat(stats?.totalPayable || "0").toFixed(2)}`,
+            tone: "emerald",
+            icon: <CreditCard className="h-4 w-4 text-emerald-500" />,
+          },
+          {
+            label: "Successful Orders",
+            value: stats?.successCount ?? 0,
+            sublabel: `Tax collected: ₹${parseFloat(stats?.totalTaxCollected || "0").toFixed(2)}`,
+            tone: "primary",
+            icon: <CheckCircle2 className="h-4 w-4 text-primary" />,
+          },
+          {
+            label: "Pending Orders",
+            value: stats?.pendingCount ?? 0,
+            sublabel: "Awaiting PayU webhook or reconcile",
+            tone: (stats?.pendingCount ?? 0) > 0 ? "amber" : "default",
+            icon: <Clock className="h-4 w-4 text-amber-500" />,
+          },
+          {
+            label: "Failed / Cancelled",
+            value: stats?.failedCount ?? 0,
+            sublabel: `Out of ${stats?.totalOrders ?? 0} matching orders`,
+            tone: (stats?.failedCount ?? 0) > 0 ? "rose" : "default",
+            icon: <AlertTriangle className="h-4 w-4 text-rose-500" />,
+          },
+        ]}
+      />
+
+      <TableFilterBar
+        search={search}
+        onSearchChange={(val) => {
+          setSearch(val);
+          setOffset(0);
+        }}
+        searchPlaceholder="Search order UUID, PayU Txn ID, phone, or user..."
+        selects={[
+          {
+            label: "Status",
+            value: status,
+            onChange: (val) => {
+              setStatus(val);
+              setOffset(0);
+            },
+            options: [
+              { value: "all", label: "All Statuses" },
+              { value: "success", label: "Success" },
+              { value: "pending", label: "Pending" },
+              { value: "failed", label: "Failed" },
+              { value: "user_cancelled", label: "Cancelled" },
+            ],
+          },
+        ]}
+        fromDate={fromDate}
+        toDate={toDate}
+        onFromDateChange={(val) => {
+          setFromDate(val);
+          setOffset(0);
+        }}
+        onToDateChange={(val) => {
+          setToDate(val);
+          setOffset(0);
+        }}
+        onReset={handleReset}
+      />
+
+      <div className="rounded-xl border border-border bg-card overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs text-left">
+            <thead className="bg-muted/40 text-[11px] uppercase tracking-wider text-muted-foreground border-b border-border">
+              <tr>
+                <th className="px-4 py-3">Order / Txn</th>
+                <th className="px-4 py-3">User</th>
+                <th className="px-4 py-3 text-right">Base (₹)</th>
+                <th className="px-4 py-3 text-right">Tax (₹)</th>
+                <th className="px-4 py-3 text-right">Total (₹)</th>
+                <th className="px-4 py-3">Status</th>
+                <th className="px-4 py-3">Created</th>
+                <th className="px-4 py-3 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border">
+              {isLoading ? (
+                <tr>
+                  <td colSpan={8} className="px-4 py-8 text-center text-muted-foreground">
+                    Loading recharges...
+                  </td>
+                </tr>
+              ) : isError ? (
+                <tr>
+                  <td colSpan={8} className="px-4 py-8 text-center text-rose-500">
+                    Failed to load recharge orders.
+                  </td>
+                </tr>
+              ) : orders.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="px-4 py-8 text-center text-muted-foreground">
+                    No recharge orders match your filters.
+                  </td>
+                </tr>
+              ) : (
+                orders.map((o) => (
+                  <tr key={o.id} className="hover:bg-muted/20">
+                    <td className="px-4 py-3 font-mono">
+                      <div className="text-foreground">#{o.id}</div>
+                      <div className="text-[10px] text-muted-foreground truncate max-w-[160px]">
+                        {o.pg_txn_id || o.uuid}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="font-semibold text-foreground">
+                        {o.user_nickname}
+                      </div>
+                      <div className="text-[11px] font-mono text-muted-foreground">
+                        {o.user_phone}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono font-semibold">
+                      ₹{parseFloat(o.base_amount).toFixed(2)}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono text-muted-foreground">
+                      ₹{parseFloat(o.tax_amount).toFixed(2)}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono font-semibold text-foreground">
+                      ₹{parseFloat(o.total_amount).toFixed(2)}
+                    </td>
+                    <td className="px-4 py-3">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold capitalize ${
+                          o.status === "success"
+                            ? "bg-emerald-500/15 text-emerald-500"
+                            : o.status === "pending"
+                              ? "bg-amber-500/15 text-amber-500"
+                              : "bg-rose-500/15 text-rose-500"
+                        }`}
+                      >
+                        {o.status}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 font-mono text-muted-foreground whitespace-nowrap">
+                      {new Date(o.created_at).toLocaleString("en-IN")}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      {o.status !== "success" ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const note = window.prompt(
+                              "Enter PayU verification / reconciliation note:",
+                              "Verified in PayU dashboard",
+                            );
+                            if (note && note.trim()) {
+                              reconcileMutation.mutate({
+                                id: o.id,
+                                note: note.trim(),
+                              });
+                            }
+                          }}
+                          className="h-7 px-2.5 rounded-md border border-emerald-500/30 text-emerald-500 hover:bg-emerald-500/10 text-[11px] font-medium inline-flex items-center gap-1"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          Reconcile
+                        </button>
+                      ) : (
+                        <span className="text-[11px] text-muted-foreground">—</span>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
         </div>
 
-        {/* Search Bar */}
-        <div className="relative w-full sm:w-64">
-          <Search className="absolute left-3 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setPage(1);
+        <div className="px-4 pb-3">
+          <PaginationBar
+            total={total}
+            limit={limit}
+            offset={offset}
+            onPageChange={setOffset}
+            onLimitChange={(next) => {
+              setLimit(next);
+              setOffset(0);
             }}
-            placeholder="Search txn ID or user..."
-            className="w-full rounded-lg border border-input bg-background pl-8 pr-3 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
           />
         </div>
       </div>
-
-      {/* Data Renderers */}
-      {isLoading ? (
-        <div className="rounded-xl border border-border bg-card p-12 text-center text-xs text-muted-foreground">
-          Fetching live PayU orders...
-        </div>
-      ) : isError ? (
-        <div className="rounded-xl border border-rose-500/20 bg-rose-500/10 p-6 text-xs text-rose-500 flex items-center gap-3">
-          <AlertCircle className="h-5 w-5 shrink-0" />
-          <div>
-            <span className="font-semibold block">
-              Failed to load recharge ledger
-            </span>
-            Ensure your backend is running and you have superadmin privileges.
-          </div>
-        </div>
-      ) : (
-        <RechargesTable orders={orders} onSelect={(o) => setSelectedOrder(o)} />
-      )}
-
-      {/* Inspector Modal */}
-      <RechargeInspectModal
-        order={selectedOrder}
-        onClose={() => setSelectedOrder(null)}
-        onReconcile={handleReconcile}
-        isReconciling={isReconciling}
-      />
     </div>
   );
 }

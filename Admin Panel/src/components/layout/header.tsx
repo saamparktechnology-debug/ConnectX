@@ -29,6 +29,8 @@ export function Header() {
     if (path.includes("/verification")) return "Voice KYC Queue";
     if (path.includes("/withdrawals")) return "UPI Payout Settlement";
     if (path.includes("/reviews")) return "Flagged Call Reviews";
+    if (path.includes("/recharge-tiers")) return "Amount Threshold Master";
+    if (path.includes("/preset-avatars")) return "Preset Avatar Master";
     if (path.includes("/users")) return "User Management";
     return "Operations Dashboard";
   };

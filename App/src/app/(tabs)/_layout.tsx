@@ -13,15 +13,22 @@ export default function TabsLayout() {
     <Tabs
       screenOptions={{
         headerShown: false,
-        tabBarActiveTintColor: colors.primary,
-        tabBarInactiveTintColor: colors.textMuted,
+        tabBarActiveTintColor: "#4673F6",
+        tabBarInactiveTintColor:
+          activeScheme === "dark" ? colors.textMuted : "#374151",
         tabBarStyle: {
-          backgroundColor: activeScheme === "dark" ? colors.surface : "#F0F0FA",
-          borderTopColor: colors.border,
+          backgroundColor: activeScheme === "dark" ? colors.surface : "#FFFFFF",
+          borderTopColor:
+            activeScheme === "dark" ? colors.border : "rgba(15, 23, 42, 0.06)",
           borderTopWidth: 1,
-          height: 68,
+          height: 66,
           paddingTop: 8,
           paddingBottom: 8,
+          elevation: 8,
+          shadowColor: "#0F172A",
+          shadowOpacity: 0.06,
+          shadowRadius: 12,
+          shadowOffset: { width: 0, height: -2 },
         },
         tabBarLabelStyle: {
           fontSize: 11,
@@ -76,7 +83,7 @@ export default function TabsLayout() {
       <Tabs.Screen
         name="calls"
         options={{
-          title: "Calls",
+          title: "Recents",
           tabBarIcon: ({ color, focused }) => (
             <Ionicons
               name={focused ? "time" : "time-outline"}
@@ -87,12 +94,12 @@ export default function TabsLayout() {
         }}
       />
 
-      {/* <Tabs.Screen
+      <Tabs.Screen
         name="profile"
         options={{
           href: null,
         }}
-      /> */}
+      />
     </Tabs>
   );
 }

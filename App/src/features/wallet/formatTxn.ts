@@ -12,6 +12,24 @@ const TXN_LABELS: Record<WalletTransaction["type"], string> = {
 };
 
 export function labelForTxn(t: WalletTransaction): string {
+  if (t.type === "promotion" && t.metadata) {
+    const meta =
+      typeof t.metadata === "string"
+        ? (() => {
+            try {
+              return JSON.parse(t.metadata);
+            } catch {
+              return null;
+            }
+          })()
+        : t.metadata;
+    if (meta?.reason === "joining_bonus") return "Joining Bonus";
+    if (meta?.reason === "recharge_threshold_bonus") {
+      return meta.bonusPercent
+        ? `Recharge Bonus (+${meta.bonusPercent}%)`
+        : "Recharge Bonus";
+    }
+  }
   return TXN_LABELS[t.type] ?? "Transaction";
 }
 

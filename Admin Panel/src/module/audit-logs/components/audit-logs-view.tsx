@@ -1,104 +1,241 @@
 "use client";
 
-import React, { useState } from "react";
-import { ShieldAlert, RefreshCw, AlertCircle, FileText } from "lucide-react";
-import { useAuditLogs } from "../hooks/use-audit-logs";
+import { useState, useCallback } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { ShieldAlert, Clock, Users, Activity } from "lucide-react";
+import { apiClient } from "@/lib/api";
+import { StatsGrid } from "@/components/common/StatsGrid";
+import { TableFilterBar } from "@/components/common/TableFilterBar";
+import { PaginationBar } from "@/components/common/PaginationBar";
+
+interface AuditLogRow {
+  id: number;
+  admin_id: number;
+  action: string;
+  target_type: string;
+  target_id: string;
+  details: string;
+  ip_address: string | null;
+  created_at: string;
+  admin_email: string;
+}
+
+interface AuditLogsResponse {
+  logs: AuditLogRow[];
+  total: number;
+  limit: number;
+  offset: number;
+  stats: {
+    totalLogs: number;
+    todayLogs: number;
+    uniqueAdmins: number;
+    distinctActions: number;
+  };
+}
 
 export function AuditLogsView() {
-  const [page, setPage] = useState(1);
-  const { logs, total, isLoading, isError, refetch } = useAuditLogs(page, 50);
+  const [search, setSearch] = useState("");
+  const [entityType, setEntityType] = useState("all");
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  const [limit, setLimit] = useState(50);
+  const [offset, setOffset] = useState(0);
+
+  const { data, isLoading, isError } = useQuery<AuditLogsResponse>({
+    queryKey: [
+      "admin",
+      "audit-logs",
+      search,
+      entityType,
+      fromDate,
+      toDate,
+      limit,
+      offset,
+    ],
+    queryFn: async () => {
+      const res = await apiClient.get<{
+        success: boolean;
+        data: AuditLogsResponse;
+      }>("/admin/audit-logs", {
+        params: {
+          search: search || undefined,
+          entityType: entityType !== "all" ? entityType : undefined,
+          fromDate: fromDate || undefined,
+          toDate: toDate || undefined,
+          limit,
+          offset,
+        },
+      });
+      return res.data.data;
+    },
+  });
+
+  const handleReset = useCallback(() => {
+    setSearch("");
+    setEntityType("all");
+    setFromDate("");
+    setToDate("");
+    setOffset(0);
+  }, []);
+
+  const stats = data?.stats;
+  const logs = data?.logs ?? [];
+  const total = data?.total ?? 0;
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border pb-5">
-        <div>
-          <div className="flex items-center gap-2">
-            <ShieldAlert className="h-5 w-5 text-primary" />
-            <h1 className="text-xl font-bold tracking-tight text-foreground">
-              Administrative Audit Logs
-            </h1>
-          </div>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Tamper-evident trail tracking every admin decision, reconciliation,
-            and balance mutation.
-          </p>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => refetch()}
-          disabled={isLoading}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card text-xs font-medium text-foreground hover:bg-accent transition-all disabled:opacity-50"
-        >
-          <RefreshCw
-            className={`h-3.5 w-3.5 ${isLoading ? "animate-spin" : ""}`}
-          />{" "}
-          Refresh
-        </button>
+    <div className="space-y-5">
+      <div className="border-b border-border pb-4">
+        <h1 className="text-xl font-bold tracking-tight text-foreground">
+          Admin Audit Logs
+        </h1>
+        <p className="mt-1 text-xs text-muted-foreground">
+          Tamper-evident trail of administrative actions, settlements, and
+          overrides.
+        </p>
       </div>
 
-      {isLoading ? (
-        <div className="rounded-xl border border-border bg-card p-12 text-center text-xs text-muted-foreground">
-          Reading administrative audit journal...
-        </div>
-      ) : isError ? (
-        <div className="rounded-xl border border-rose-500/20 bg-rose-500/10 p-6 text-xs text-rose-500 flex items-center gap-3">
-          <AlertCircle className="h-5 w-5 shrink-0" />
-          <span>Failed to load audit records.</span>
-        </div>
-      ) : logs.length === 0 ? (
-        <div className="rounded-2xl border border-border bg-card p-12 text-center text-xs text-muted-foreground">
-          No audit entries recorded yet.
-        </div>
-      ) : (
-        <div className="overflow-x-auto rounded-xl border border-border bg-card">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-muted text-[11px] font-semibold text-muted-foreground uppercase tracking-wider border-b border-border">
+      <StatsGrid
+        isLoading={isLoading}
+        items={[
+          {
+            label: "Matching Audit Events",
+            value: (stats?.totalLogs ?? 0).toLocaleString("en-IN"),
+            sublabel: "Filtered log entries",
+            icon: <ShieldAlert className="h-4 w-4 text-primary" />,
+          },
+          {
+            label: "Events Today",
+            value: stats?.todayLogs ?? 0,
+            sublabel: "Since 00:00 UTC",
+            tone: "sky",
+            icon: <Clock className="h-4 w-4 text-sky-500" />,
+          },
+          {
+            label: "Active Admins",
+            value: stats?.uniqueAdmins ?? 0,
+            sublabel: "Distinct admin actors",
+            tone: "emerald",
+            icon: <Users className="h-4 w-4 text-emerald-500" />,
+          },
+          {
+            label: "Action Types",
+            value: stats?.distinctActions ?? 0,
+            sublabel: "Unique mutation categories",
+            icon: <Activity className="h-4 w-4" />,
+          },
+        ]}
+      />
+
+      <TableFilterBar
+        search={search}
+        onSearchChange={(val) => {
+          setSearch(val);
+          setOffset(0);
+        }}
+        searchPlaceholder="Search action, entity ID, or admin email..."
+        selects={[
+          {
+            label: "Entity",
+            value: entityType,
+            onChange: (val) => {
+              setEntityType(val);
+              setOffset(0);
+            },
+            options: [
+              { value: "all", label: "All Entities" },
+              { value: "user", label: "User" },
+              { value: "withdrawal", label: "Withdrawal" },
+              { value: "recharge", label: "Recharge" },
+              { value: "verification_submission", label: "Voice KYC" },
+              { value: "promotion", label: "Promotion" },
+              { value: "global_target", label: "Target" },
+            ],
+          },
+        ]}
+        fromDate={fromDate}
+        toDate={toDate}
+        onFromDateChange={(val) => {
+          setFromDate(val);
+          setOffset(0);
+        }}
+        onToDateChange={(val) => {
+          setToDate(val);
+          setOffset(0);
+        }}
+        onReset={handleReset}
+      />
+
+      <div className="rounded-xl border border-border bg-card overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs text-left">
+            <thead className="bg-muted/40 text-[11px] uppercase tracking-wider text-muted-foreground border-b border-border">
               <tr>
-                <th className="py-3 px-4">Log ID</th>
-                <th className="py-3 px-4">Admin Email</th>
-                <th className="py-3 px-4">Action</th>
-                <th className="py-3 px-4">Target Entity</th>
-                <th className="py-3 px-4">Payload Details</th>
-                <th className="py-3 px-4">Timestamp</th>
+                <th className="px-4 py-3">Timestamp</th>
+                <th className="px-4 py-3">Admin</th>
+                <th className="px-4 py-3">Action</th>
+                <th className="px-4 py-3">Target</th>
+                <th className="px-4 py-3">Details</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-border font-mono text-foreground">
-              {logs.map((log) => (
-                <tr
-                  key={log.id}
-                  className="hover:bg-accent/40 transition-colors"
-                >
-                  <td className="py-3 px-4 font-bold text-primary">
-                    #{log.id}
-                  </td>
-                  <td className="py-3 px-4 font-sans text-foreground">
-                    {log.admin_email || `Admin #${log.admin_id}`}
-                  </td>
-                  <td className="py-3 px-4">
-                    <span className="px-2 py-0.5 rounded text-[10px] font-semibold uppercase bg-primary/10 text-primary border border-primary/20">
-                      {log.action}
-                    </span>
-                  </td>
-                  <td className="py-3 px-4 text-muted-foreground">
-                    {log.target_type} #{log.target_id}
-                  </td>
-                  <td className="py-3 px-4 text-[11px] max-w-xs truncate text-muted-foreground select-all font-mono">
-                    {log.details || "—"}
-                  </td>
-                  <td className="py-3 px-4 font-sans text-muted-foreground">
-                    {new Date(log.created_at).toLocaleDateString("en-IN", {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                      second: "2-digit",
-                    })}
+            <tbody className="divide-y divide-border">
+              {isLoading ? (
+                <tr>
+                  <td colSpan={5} className="px-4 py-8 text-center text-muted-foreground">
+                    Loading audit logs...
                   </td>
                 </tr>
-              ))}
+              ) : isError ? (
+                <tr>
+                  <td colSpan={5} className="px-4 py-8 text-center text-rose-500">
+                    Failed to load audit logs.
+                  </td>
+                </tr>
+              ) : logs.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-4 py-8 text-center text-muted-foreground">
+                    No audit log entries match your filters.
+                  </td>
+                </tr>
+              ) : (
+                logs.map((l) => (
+                  <tr key={l.id} className="hover:bg-muted/20">
+                    <td className="px-4 py-3 font-mono text-muted-foreground whitespace-nowrap">
+                      {new Date(l.created_at).toLocaleString("en-IN")}
+                    </td>
+                    <td className="px-4 py-3 font-medium text-foreground">
+                      {l.admin_email}
+                    </td>
+                    <td className="px-4 py-3">
+                      <span className="px-2 py-0.5 rounded-md font-mono text-[10px] font-semibold bg-primary/15 text-primary">
+                        {l.action}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 font-mono text-muted-foreground">
+                      {l.target_type} #{l.target_id}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-[11px] text-muted-foreground max-w-md truncate">
+                      {l.details || "—"}
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
-      )}
+
+        <div className="px-4 pb-3">
+          <PaginationBar
+            total={total}
+            limit={limit}
+            offset={offset}
+            onPageChange={setOffset}
+            onLimitChange={(next) => {
+              setLimit(next);
+              setOffset(0);
+            }}
+          />
+        </div>
+      </div>
     </div>
   );
 }

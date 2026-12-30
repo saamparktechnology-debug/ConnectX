@@ -76,6 +76,7 @@ export default function ProfileEditScreen() {
 
           <AvatarPicker
             nickname={nickname}
+            gender={user.gender}
             value={avatar}
             onChange={setAvatar}
           />

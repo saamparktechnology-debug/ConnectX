@@ -1,0 +1,605 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum Gender {
+  male
+  female
+}
+
+enum VerificationStatus {
+  unverified
+  pending
+  approved
+  rejected
+}
+
+enum AccountState {
+  active
+  suspended
+  banned
+  deactivated
+}
+
+enum WalletTxnType {
+  recharge
+  call_debit
+  call_credit
+  withdrawal
+  withdrawal_refund
+  promotion
+  admin_adjustment
+  manual_credit
+  manual_debit
+}
+
+enum WalletDirection {
+  credit
+  debit
+}
+
+enum RechargeStatus {
+  pending
+  success
+  failed
+  user_cancelled
+}
+
+enum WithdrawalStatus {
+  pending
+  paid
+  rejected
+  failed
+}
+
+enum CallSessionStatus {
+  initiated
+  ringing
+  accepted
+  rejected
+  missed
+  cancelled
+  completed
+  failed
+}
+
+enum CallHistoryStatus {
+  finalized
+  refunded
+  disputed
+}
+
+enum BroadcastTargetStatus {
+  ringing
+  accepted
+  rejected
+  missed
+  cancelled
+}
+
+model UserIdSequence {
+  id         Int @id @default(1)
+  nextNumber Int @default(1) @map("next_number")
+
+  @@map("user_id_sequence")
+}
+
+model User {
+  id                     Int                @id @default(autoincrement())
+  uuid                   String             @unique @db.Char(36)
+  publicId               String?            @unique @map("public_id") @db.VarChar(20)
+  phone                  String             @unique @db.VarChar(25)
+  gender                 Gender
+  nickname               String             @db.VarChar(100)
+  realName               String?            @map("real_name") @db.VarChar(150)
+  birthYear              Int?               @map("birth_year")
+  idNumber               Bytes?             @map("id_number")
+  idNumberKeyId          String?            @map("id_number_key_id") @db.VarChar(64)
+  idName                 String?            @map("id_name") @db.VarChar(150)
+  avatarUrl              String?            @map("avatar_url") @db.VarChar(500)
+  primaryLanguage        String?            @map("primary_language") @db.VarChar(50)
+  categoryTag            String?            @map("category_tag") @db.VarChar(50)
+  verificationStatus     VerificationStatus @default(unverified) @map("verification_status")
+  accountState           AccountState       @default(active) @map("account_state")
+  suspensionReason       String?            @map("suspension_reason") @db.Text
+  suspendedBy            Int?               @map("suspended_by")
+  suspendedAt            DateTime?          @map("suspended_at") @db.DateTime(3)
+  isOnline               Boolean            @default(false) @map("is_online")
+  walletBalance          Decimal            @default(0.00) @map("wallet_balance") @db.Decimal(12, 2)
+  onboardingCompletedAt  DateTime?          @map("onboarding_completed_at") @db.DateTime(3)
+  lastSeenAt             DateTime?          @map("last_seen_at") @db.DateTime(3)
+  termsAcceptedAt        DateTime?          @map("terms_accepted_at") @db.DateTime(3)
+  channelsAcknowledgedAt DateTime?          @map("channels_acknowledged_at") @db.DateTime(3)
+  createdAt              DateTime           @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt              DateTime           @updatedAt @map("updated_at") @db.DateTime(3)
+  deletedAt              DateTime?          @map("deleted_at") @db.DateTime(3)
+
+  refreshTokens          AuthRefreshToken[]
+  devices                UserDevice[]
+  receivedNotifications  UserNotification[]       @relation("NotificationRecipient")
+  sentNotifications      UserNotification[]       @relation("NotificationSender")
+  verifications          VerificationSubmission[]
+  callerSessions         CallSession[]            @relation("CallerSessions")
+  receiverSessions       CallSession[]            @relation("ReceiverSessions")
+  broadcastTargets       CallBroadcastTarget[]
+  callerHistory          CallHistory[]            @relation("CallerHistory")
+  receiverHistory        CallHistory[]            @relation("ReceiverHistory")
+  ratingsGiven           RatingReview[]           @relation("RatingsGiven")
+  ratingsReceived        RatingReview[]           @relation("RatingsReceived")
+  walletTransactions     WalletTransaction[]
+  recharges              Recharge[]
+  withdrawals            Withdrawal[]
+  targetAwards           FemaleTargetAward[]
+  promotionGrants        WalletPromotionGrant[]
+
+  @@index([gender, isOnline, verificationStatus, accountState])
+  @@map("users")
+}
+
+model OtpCode {
+  id         Int       @id @default(autoincrement())
+  phone      String    @db.VarChar(25)
+  codeHash   String    @map("code_hash") @db.VarChar(128)
+  attempts   Int       @default(0)
+  expiresAt  DateTime  @map("expires_at") @db.DateTime(3)
+  consumedAt DateTime? @map("consumed_at") @db.DateTime(3)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+
+  @@index([phone, expiresAt])
+  @@map("otp_codes")
+}
+
+model AuthRefreshToken {
+  id        Int       @id @default(autoincrement())
+  userId    Int       @map("user_id")
+  tokenHash String    @unique @map("token_hash") @db.VarChar(128)
+  familyId  String    @map("family_id") @db.Char(36)
+  deviceId  String    @map("device_id") @db.VarChar(128)
+  expiresAt DateTime  @map("expires_at") @db.DateTime(3)
+  revokedAt DateTime? @map("revoked_at") @db.DateTime(3)
+  createdAt DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([familyId])
+  @@map("auth_refresh_tokens")
+}
+
+model UserDevice {
+  id          Int      @id @default(autoincrement())
+  userId      Int      @map("user_id")
+  deviceId    String   @map("device_id") @db.VarChar(128)
+  platform    String   @default("android") @db.VarChar(32)
+  pushToken   String?  @map("push_token") @db.VarChar(512)
+  pushEnabled  Boolean   @default(true) @map("push_enabled")
+  lastActiveAt DateTime? @map("last_active_at") @db.DateTime(3)
+  createdAt   DateTime @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.DateTime(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, deviceId])
+  @@map("user_devices")
+}
+
+model UserNotification {
+  id          Int       @id @default(autoincrement())
+  recipientId Int       @map("recipient_id")
+  senderId    Int       @map("sender_id")
+  type        String    @db.VarChar(50)
+  message     String    @db.Text
+  readAt      DateTime? @map("read_at") @db.DateTime(3)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+
+  recipient User @relation("NotificationRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+  sender    User @relation("NotificationSender", fields: [senderId], references: [id], onDelete: Cascade)
+
+  @@index([recipientId, createdAt])
+  @@index([senderId, createdAt])
+  @@map("user_notifications")
+}
+
+model VerificationSubmission {
+  id                  Int                @id @default(autoincrement())
+  uuid                String             @unique @db.Char(36)
+  userId              Int                @map("user_id")
+  voiceUrl            String             @map("voice_url") @db.VarChar(500)
+  voiceDurationSec    Int                @map("voice_duration_sec")
+  voiceMime           String             @map("voice_mime") @db.VarChar(100)
+  voiceSizeBytes      Int                @map("voice_size_bytes")
+  status              VerificationStatus @default(pending)
+  reviewedBy          Int?               @map("reviewed_by")
+  reviewedAt          DateTime?          @map("reviewed_at") @db.DateTime(3)
+  rejectionReasonCode String?            @map("rejection_reason_code") @db.VarChar(64)
+  rejectionReasonNote String?            @map("rejection_reason_note") @db.Text
+  createdAt           DateTime           @default(now()) @map("created_at") @db.DateTime(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([userId])
+  @@map("verification_submissions")
+}
+
+model CallSession {
+  id          Int               @id @default(autoincrement())
+  uuid        String            @unique @db.Char(36)
+  roomId      String            @map("room_id") @db.VarChar(128)
+  callerId    Int               @map("caller_id")
+  receiverId  Int?              @map("receiver_id")
+  status      CallSessionStatus @default(initiated)
+  initiatedAt DateTime          @default(now()) @map("initiated_at") @db.DateTime(3)
+  expiresAt   DateTime          @map("expires_at") @db.DateTime(3)
+  acceptedAt  DateTime?         @map("accepted_at") @db.DateTime(3)
+  endedAt     DateTime?         @map("ended_at") @db.DateTime(3)
+  endReason   String?           @map("end_reason") @db.VarChar(64)
+
+  caller           User                  @relation("CallerSessions", fields: [callerId], references: [id])
+  receiver         User?                 @relation("ReceiverSessions", fields: [receiverId], references: [id])
+  broadcastTargets CallBroadcastTarget[]
+  history          CallHistory?
+
+  @@index([status, expiresAt])
+  @@index([callerId, status])
+  @@index([receiverId, status])
+  @@map("call_sessions")
+}
+
+model CallBroadcastTarget {
+  id         Int                   @id @default(autoincrement())
+  sessionId  Int                   @map("session_id")
+  receiverId Int                   @map("receiver_id")
+  status     BroadcastTargetStatus @default(ringing)
+  createdAt  DateTime              @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt  DateTime              @updatedAt @map("updated_at") @db.DateTime(3)
+
+  session  CallSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  receiver User        @relation(fields: [receiverId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, receiverId])
+  @@index([receiverId, status])
+  @@map("call_broadcast_targets")
+}
+
+model CallHistory {
+  id              Int               @id @default(autoincrement())
+  uuid            String            @unique @db.Char(36)
+  sessionId       Int               @unique @map("session_id")
+  callerId        Int               @map("caller_id")
+  receiverId      Int               @map("receiver_id")
+  startTime       DateTime          @map("start_time") @db.DateTime(3)
+  endTime         DateTime          @map("end_time") @db.DateTime(3)
+  durationSeconds Int               @map("duration_seconds")
+  billedMinutes   Int               @map("billed_minutes")
+  rateCaller      Decimal           @map("rate_caller") @db.Decimal(10, 2)
+  rateReceiver    Decimal           @map("rate_receiver") @db.Decimal(10, 2)
+  amountDeducted  Decimal           @map("amount_deducted") @db.Decimal(12, 2)
+  amountEarned    Decimal           @map("amount_earned") @db.Decimal(12, 2)
+  platformMargin  Decimal           @map("platform_margin") @db.Decimal(12, 2)
+  status          CallHistoryStatus @default(finalized)
+  createdAt       DateTime          @default(now()) @map("created_at") @db.DateTime(3)
+
+  session  CallSession    @relation(fields: [sessionId], references: [id])
+  caller   User           @relation("CallerHistory", fields: [callerId], references: [id])
+  receiver User           @relation("ReceiverHistory", fields: [receiverId], references: [id])
+  ratings  RatingReview[]
+
+  @@index([callerId, startTime])
+  @@index([receiverId, startTime])
+  @@map("calls_history")
+}
+
+model RatingReview {
+  id            Int      @id @default(autoincrement())
+  callId        Int      @map("call_id")
+  raterId       Int      @map("rater_id")
+  rateeId       Int      @map("ratee_id")
+  rating        Int
+  review        String?  @db.Text
+  isFlagged     Boolean  @default(false) @map("is_flagged")
+  flaggedReason String?  @map("flagged_reason") @db.VarChar(255)
+  createdAt     DateTime @default(now()) @map("created_at") @db.DateTime(3)
+
+  call  CallHistory @relation(fields: [callId], references: [id], onDelete: Cascade)
+  rater User        @relation("RatingsGiven", fields: [raterId], references: [id])
+  ratee User        @relation("RatingsReceived", fields: [rateeId], references: [id])
+
+  @@unique([callId, raterId])
+  @@index([isFlagged, createdAt])
+  @@map("ratings_reviews")
+}
+
+model WalletTransaction {
+  id             Int             @id @default(autoincrement())
+  uuid           String          @unique @db.Char(36)
+  userId         Int             @map("user_id")
+  type           WalletTxnType
+  direction      WalletDirection
+  amount         Decimal         @db.Decimal(12, 2)
+  balanceBefore  Decimal         @map("balance_before") @db.Decimal(12, 2)
+  balanceAfter   Decimal         @map("balance_after") @db.Decimal(12, 2)
+  referenceType  String          @map("reference_type") @db.VarChar(40)
+  referenceId    Int             @map("reference_id")
+  referenceUuid  String?         @map("reference_uuid") @db.Char(36)
+  idempotencyKey String?         @unique @map("idempotency_key") @db.VarChar(128)
+  metadata       Json?
+  createdAt      DateTime        @default(now()) @map("created_at") @db.DateTime(3)
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId, createdAt])
+  @@index([type, createdAt])
+  @@map("wallet_transactions")
+}
+
+model Recharge {
+  id             Int            @id @default(autoincrement())
+  uuid           String         @unique @db.Char(36)
+  userId         Int            @map("user_id")
+  baseAmount     Decimal        @map("base_amount") @db.Decimal(12, 2)
+  taxAmount      Decimal        @map("tax_amount") @db.Decimal(12, 2)
+  totalAmount    Decimal        @map("total_amount") @db.Decimal(12, 2)
+  currency       String         @default("INR") @db.VarChar(10)
+  status         RechargeStatus @default(pending)
+  pgProvider     String         @default("payu") @map("pg_provider") @db.VarChar(32)
+  pgOrderId      String?        @map("pg_order_id") @db.VarChar(128)
+  pgTxnId        String?        @map("pg_txn_id") @db.VarChar(128)
+  pgStatus       String?        @map("pg_status") @db.VarChar(64)
+  pgHash         String?        @map("pg_hash") @db.VarChar(256)
+  idempotencyKey String         @unique @map("idempotency_key") @db.VarChar(128)
+  createdAt      DateTime       @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt      DateTime       @updatedAt @map("updated_at") @db.DateTime(3)
+
+  user                User                 @relation(fields: [userId], references: [id])
+  paymentTransactions PaymentTransaction[]
+
+  @@index([status, createdAt])
+  @@index([userId, createdAt])
+  @@map("recharges")
+}
+
+model PaymentTransaction {
+  id            Int      @id @default(autoincrement())
+  provider      String   @db.VarChar(32)
+  eventType     String   @map("event_type") @db.VarChar(64)
+  providerTxnId String   @map("provider_txn_id") @db.VarChar(128)
+  rawPayload    Json     @map("raw_payload")
+  rechargeId    Int?     @map("recharge_id")
+  processed     Boolean  @default(false)
+  createdAt     DateTime @default(now()) @map("created_at") @db.DateTime(3)
+
+  recharge Recharge? @relation(fields: [rechargeId], references: [id])
+
+  @@unique([provider, providerTxnId])
+  @@map("payment_transactions")
+}
+
+model RechargeBonusTier {
+  id           Int      @id @default(autoincrement())
+  title        String?  @db.VarChar(100)
+  minAmount    Decimal  @map("min_amount") @db.Decimal(10, 2)
+  bonusPercent Decimal  @default(0.00) @map("bonus_percent") @db.Decimal(5, 2)
+  badgeText    String?  @map("badge_text") @db.VarChar(40)
+  isFeatured   Boolean  @default(false) @map("is_featured")
+  isActive     Boolean  @default(true) @map("is_active")
+  sortOrder    Int      @default(0) @map("sort_order")
+  createdAt    DateTime @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.DateTime(3)
+
+  @@index([isActive, minAmount])
+  @@map("recharge_bonus_tiers")
+}
+
+model Withdrawal {
+  id              Int              @id @default(autoincrement())
+  uuid            String           @unique @db.Char(36)
+  userId          Int              @map("user_id")
+  requestedAmount Decimal          @map("requested_amount") @db.Decimal(12, 2)
+  taxAmount       Decimal          @map("tax_amount") @db.Decimal(12, 2)
+  netAmount       Decimal          @map("net_amount") @db.Decimal(12, 2)
+  payoutMethod    String           @default("upi") @map("payout_method") @db.VarChar(32)
+  payoutUpiId     String           @map("payout_upi_id") @db.VarChar(128)
+  status          WithdrawalStatus @default(pending)
+  processedBy     Int?             @map("processed_by")
+  processedAt     DateTime?        @map("processed_at") @db.DateTime(3)
+  adminNote       String?          @map("admin_note") @db.Text
+  idempotencyKey  String           @unique @map("idempotency_key") @db.VarChar(128)
+  createdAt       DateTime         @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt       DateTime         @updatedAt @map("updated_at") @db.DateTime(3)
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([status, createdAt])
+  @@index([userId, createdAt])
+  @@map("withdrawals")
+}
+
+model GlobalTarget {
+  id            Int      @id @default(autoincrement())
+  title         String   @db.VarChar(120)
+  periodYear    Int      @map("period_year")
+  periodMonth   Int      @map("period_month")
+  targetMinutes Int      @map("target_minutes")
+  prizeAmount   Decimal  @map("prize_amount") @db.Decimal(10, 2)
+  isActive      Boolean  @default(true) @map("is_active")
+  notes         String?  @db.Text
+  createdAt     DateTime @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.DateTime(3)
+
+  awards FemaleTargetAward[]
+
+  @@index([periodYear, periodMonth, isActive])
+  @@map("global_targets")
+}
+
+model FemaleTargetAward {
+  id              Int      @id @default(autoincrement())
+  targetId        Int      @map("target_id")
+  userId          Int      @map("user_id")
+  achievedMinutes Int      @map("achieved_minutes")
+  prizeAmount     Decimal  @map("prize_amount") @db.Decimal(10, 2)
+  awardedAt       DateTime @default(now()) @map("awarded_at") @db.DateTime(3)
+
+  target GlobalTarget @relation(fields: [targetId], references: [id], onDelete: Cascade)
+  user   User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([targetId, userId])
+  @@index([userId])
+  @@map("female_target_awards")
+}
+
+
+model WalletPromotion {
+  id           Int      @id @default(autoincrement())
+  code         String   @unique @db.VarChar(64)
+  name         String   @db.VarChar(120)
+  type         String   @default("onboarding") @db.VarChar(40)
+  amount       Decimal  @db.Decimal(10, 2)
+  targetGender String   @default("all") @map("target_gender") @db.VarChar(16)
+  isActive     Boolean  @default(true) @map("is_active")
+  startsAt     DateTime @map("starts_at") @db.DateTime(3)
+  endsAt       DateTime @map("ends_at") @db.DateTime(3)
+  createdAt    DateTime @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.DateTime(3)
+
+  grants WalletPromotionGrant[]
+
+  @@map("wallet_promotions")
+}
+
+model WalletPromotionGrant {
+  id          Int      @id @default(autoincrement())
+  promotionId Int      @map("promotion_id")
+  userId      Int      @map("user_id")
+  txnId       Int      @map("txn_id")
+  createdAt   DateTime @default(now()) @map("created_at") @db.DateTime(3)
+
+  promotion WalletPromotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  user      User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([promotionId, userId])
+  @@map("wallet_promotion_grants")
+}
+
+model Admin {
+  id           Int       @id @default(autoincrement())
+  uuid         String    @unique @db.Char(36)
+  email        String    @unique @db.VarChar(150)
+  passwordHash String    @map("password_hash") @db.VarChar(255)
+  role         String    @default("super_admin") @db.VarChar(40)
+  isActive     Boolean   @default(true) @map("is_active")
+  lastLoginAt  DateTime? @map("last_login_at") @db.DateTime(3)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.DateTime(3)
+
+  auditLogs      AdminAuditLog[]
+  passwordResets AdminPasswordReset[]
+  refreshTokens  AdminRefreshToken[]
+
+  @@map("admins")
+}
+
+model AdminPasswordReset {
+  id         Int       @id @default(autoincrement())
+  adminId    Int       @map("admin_id")
+  tokenHash  String    @map("token_hash") @db.VarChar(128)
+  expiresAt  DateTime  @map("expires_at") @db.DateTime(3)
+  consumedAt DateTime? @map("consumed_at") @db.DateTime(3)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+
+  admin Admin @relation(fields: [adminId], references: [id], onDelete: Cascade)
+
+  @@index([adminId, expiresAt])
+  @@map("admin_password_resets")
+}
+
+model AdminRefreshToken {
+  id        Int       @id @default(autoincrement())
+  adminId   Int       @map("admin_id")
+  tokenHash String    @unique @map("token_hash") @db.VarChar(128)
+  expiresAt DateTime  @map("expires_at") @db.DateTime(3)
+  revokedAt DateTime? @map("revoked_at") @db.DateTime(3)
+  createdAt DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+
+  admin Admin @relation(fields: [adminId], references: [id], onDelete: Cascade)
+
+  @@index([adminId])
+  @@map("admin_refresh_tokens")
+}
+
+model AdminAuditLog {
+  id          Int      @id @default(autoincrement())
+  adminId     Int      @map("admin_id")
+  action      String   @db.VarChar(100)
+  entityType  String   @map("entity_type") @db.VarChar(64)
+  entityId    String   @map("entity_id") @db.VarChar(64)
+  beforeState Json?    @map("before_state")
+  afterState  Json?    @map("after_state")
+  ipAddress   String?  @map("ip_address") @db.VarChar(64)
+  userAgent   String?  @map("user_agent") @db.VarChar(255)
+  createdAt   DateTime @default(now()) @map("created_at") @db.DateTime(3)
+
+  admin Admin @relation(fields: [adminId], references: [id])
+
+  @@index([adminId, createdAt])
+  @@index([action, createdAt])
+  @@map("admin_audit_logs")
+}
+
+model Language {
+  id         Int     @id @default(autoincrement())
+  code       String  @unique @db.VarChar(20)
+  name       String  @db.VarChar(100)
+  nativeName String? @map("native_name") @db.VarChar(100)
+  isActive   Boolean @default(true) @map("is_active")
+
+  @@map("languages")
+}
+
+model AppConfig {
+  id          Int      @id @default(autoincrement())
+  configKey   String   @unique @map("config_key") @db.VarChar(100)
+  configValue String   @map("config_value") @db.Text
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.DateTime(3)
+
+  @@map("app_config")
+}
+
+model IdempotencyKey {
+  id             Int      @id @default(autoincrement())
+  idempotencyKey String   @unique @map("idempotency_key") @db.VarChar(128)
+  userId         Int?     @map("user_id")
+  route          String   @db.VarChar(200)
+  statusCode     Int      @map("status_code")
+  responseBody   Json     @map("response_body")
+  createdAt      DateTime @default(now()) @map("created_at") @db.DateTime(3)
+
+  @@map("idempotency_keys")
+}
+
+enum PresetAvatarGender {
+  male
+  female
+  all
+}
+
+model PresetAvatar {
+  id           Int                @id @default(autoincrement())
+  label        String             @db.VarChar(100)
+  gender       PresetAvatarGender @default(all)
+  filename     String             @db.VarChar(255)
+  relativePath String             @map("relative_path") @db.VarChar(500)
+  sortOrder    Int                @default(0) @map("sort_order")
+  isActive     Boolean            @default(true) @map("is_active")
+  createdAt    DateTime           @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt    DateTime           @updatedAt @map("updated_at") @db.DateTime(3)
+
+  @@index([gender, isActive, sortOrder])
+  @@map("preset_avatars")
+}

@@ -31,6 +31,7 @@ export type MeResponse = {
   birthYear: number | null;
   termsAcceptedAt: string | null;
   channelsAcknowledgedAt: string | null;
+  createdAt?: string | null;
 };
 
 export type SendOtpResponse = { debugOtp?: string };

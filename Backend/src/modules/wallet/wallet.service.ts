@@ -1,132 +1,156 @@
-import { PoolConnection } from "mysql2/promise";
+import { Prisma, type WalletDirection, type WalletTxnType } from "@prisma/client";
 import { v4 as uuidv4 } from "uuid";
-import { AppError } from "../../middleware/error.middleware.js";
+import { prisma } from "../../config/prisma.js";
+import { AppError } from "../../shared/errors.js";
 import { emitToUser } from "../../socket/socket.server.js";
 
-export interface WalletMutationParams {
+export interface MutateBalanceInput {
   userId: number;
-  type:
-    | "recharge"
-    | "call_debit"
-    | "call_credit"
-    | "withdrawal"
-    | "withdrawal_refund"
-    | "promotion"
-    | "admin_adjustment";
-  direction: "credit" | "debit";
+  type: WalletTxnType;
+  direction: WalletDirection;
   amount: number;
-  referenceType:
-    | "recharge"
-    | "call"
-    | "withdrawal"
-    | "promotion"
-    | "admin_adjustment";
+  referenceType: string;
   referenceId: number;
   referenceUuid?: string | null;
   idempotencyKey?: string | null;
-  metadata?: Record<string, any>;
+  metadata?: Record<string, unknown> | null;
+  allowNegative?: boolean;
+}
+
+export interface MutateBalanceResult {
+  txnId: number;
+  txnUuid: string;
+  balanceBefore: string;
+  balanceAfter: string;
+  alreadyApplied: boolean;
 }
 
 export class WalletService {
-  /**
-   * Executes an atomic wallet balance mutation under a strict pessimistic row lock.
-   * Invariant verified against chk_wt_balance_math and chk_wt_reference_shape.
-   * Emits `wallet:updated` to the user's socket room on success.
-   */
-  public static async mutateBalance(
-    conn: PoolConnection,
-    params: WalletMutationParams,
-  ): Promise<{
-    balanceBefore: number;
-    balanceAfter: number;
-    transactionUuid: string;
-  }> {
-    // 1. Lock the user's record
-    const [rows]: any = await conn.execute(
-      `SELECT id, wallet_balance, account_state FROM users WHERE id = ? FOR UPDATE`,
-      [params.userId],
-    );
-
-    if (!rows || rows.length === 0) {
-      throw new AppError(
-        404,
-        "USER_NOT_FOUND",
-        `User with ID ${params.userId} not found.`,
-      );
+  static async mutateBalance(
+    tx: Prisma.TransactionClient,
+    input: MutateBalanceInput,
+  ): Promise<MutateBalanceResult> {
+    const amountNum = Number(input.amount);
+    if (!Number.isFinite(amountNum) || amountNum <= 0) {
+      throw new AppError(400, "INVALID_AMOUNT", "Mutation amount must be positive.");
     }
 
-    if (rows[0].account_state !== "active") {
-      throw new AppError(
-        403,
-        "ACCOUNT_NOT_ACTIVE",
-        `Account status is ${rows[0].account_state}.`,
-      );
+    if (input.idempotencyKey) {
+      const existing = await tx.walletTransaction.findUnique({
+        where: { idempotencyKey: input.idempotencyKey },
+      });
+      if (existing) {
+        return {
+          txnId: existing.id,
+          txnUuid: existing.uuid,
+          balanceBefore: existing.balanceBefore.toFixed(2),
+          balanceAfter: existing.balanceAfter.toFixed(2),
+          alreadyApplied: true,
+        };
+      }
     }
 
-    const currentBalance = parseFloat(rows[0].wallet_balance);
-    const mutationAmount = Math.round(params.amount * 100) / 100;
+    const user = await tx.user.findUnique({
+      where: { id: input.userId },
+      select: { id: true, walletBalance: true },
+    });
 
-    if (mutationAmount <= 0) {
+    if (!user) {
+      throw new AppError(404, "USER_NOT_FOUND", "Wallet owner not found.");
+    }
+
+    const before = Number(user.walletBalance);
+    const delta = input.direction === "credit" ? amountNum : -amountNum;
+    const afterRaw = Number((before + delta).toFixed(2));
+
+    if (!input.allowNegative && afterRaw < 0) {
       throw new AppError(
         400,
-        "INVALID_AMOUNT",
-        "Mutation amount must be strictly positive.",
+        "INSUFFICIENT_BALANCE",
+        "Insufficient wallet balance for this operation.",
       );
     }
 
-    let nextBalance: number;
-    if (params.direction === "debit") {
-      if (currentBalance < mutationAmount) {
-        throw new AppError(
-          400,
-          "INSUFFICIENT_BALANCE",
-          "Wallet balance is insufficient for this debit.",
-        );
-      }
-      nextBalance = Math.round((currentBalance - mutationAmount) * 100) / 100;
-    } else {
-      nextBalance = Math.round((currentBalance + mutationAmount) * 100) / 100;
-    }
+    const after = Math.max(0, afterRaw);
+    const txnUuid = uuidv4();
 
-    const transactionUuid = uuidv4();
+    await tx.user.update({
+      where: { id: input.userId },
+      data: { walletBalance: new Prisma.Decimal(after.toFixed(2)) },
+    });
 
-    // 2. Append-only ledger write
-    await conn.execute(
-      `INSERT INTO wallet_transactions 
-       (uuid, user_id, type, direction, amount, balance_before, balance_after, 
-        reference_type, reference_id, reference_uuid, idempotency_key, metadata)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        transactionUuid,
-        params.userId,
-        params.type,
-        params.direction,
-        mutationAmount.toFixed(2),
-        currentBalance.toFixed(2),
-        nextBalance.toFixed(2),
-        params.referenceType,
-        params.referenceId,
-        params.referenceUuid ?? null,
-        params.idempotencyKey ?? null,
-        params.metadata ? JSON.stringify(params.metadata) : null,
-      ],
-    );
+    const created = await tx.walletTransaction.create({
+      data: {
+        uuid: txnUuid,
+        userId: input.userId,
+        type: input.type,
+        direction: input.direction,
+        amount: new Prisma.Decimal(amountNum.toFixed(2)),
+        balanceBefore: new Prisma.Decimal(before.toFixed(2)),
+        balanceAfter: new Prisma.Decimal(after.toFixed(2)),
+        referenceType: input.referenceType,
+        referenceId: input.referenceId,
+        referenceUuid: input.referenceUuid ?? null,
+        idempotencyKey: input.idempotencyKey ?? null,
+        metadata: (input.metadata ?? Prisma.JsonNull) as Prisma.InputJsonValue,
+      },
+    });
 
-    // 3. Sync materialized balance cache column
-    await conn.execute(
-      `UPDATE users SET wallet_balance = ?, updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?`,
-      [nextBalance.toFixed(2), params.userId],
-    );
-
-    // 4. Emit live balance update to the user's sockets
-    emitToUser(params.userId, "wallet:updated", {
-      balance: nextBalance.toFixed(2),
+    // Notify connected client asynchronously after balance update
+    setImmediate(() => {
+      emitToUser(input.userId, "wallet:updated", {
+        balance: after.toFixed(2),
+        type: input.type,
+        direction: input.direction,
+        amount: amountNum.toFixed(2),
+      });
     });
 
     return {
-      balanceBefore: currentBalance,
-      balanceAfter: nextBalance,
-      transactionUuid,
+      txnId: created.id,
+      txnUuid: created.uuid,
+      balanceBefore: before.toFixed(2),
+      balanceAfter: after.toFixed(2),
+      alreadyApplied: false,
     };
+  }
+
+  static async getBalance(userId: number): Promise<{ balance: string }> {
+    const user = await prisma.user.findFirst({
+      where: { id: userId, deletedAt: null },
+      select: { walletBalance: true },
+    });
+    if (!user) {
+      throw new AppError(404, "USER_NOT_FOUND", "User not found.");
+    }
+    return { balance: user.walletBalance.toFixed(2) };
+  }
+
+  static async getUserHistory(userId: number, limit = 20, offset = 0) {
+    const take = Math.min(Math.max(limit, 1), 100);
+    const skip = Math.max(offset, 0);
+
+    const rows = await prisma.walletTransaction.findMany({
+      where: { userId },
+      orderBy: { createdAt: "desc" },
+      take,
+      skip,
+    });
+
+    return rows.map((r) => ({
+      id: r.id,
+      uuid: r.uuid,
+      user_id: r.userId,
+      type: r.type,
+      direction: r.direction,
+      amount: r.amount.toFixed(2),
+      balance_before: r.balanceBefore.toFixed(2),
+      balance_after: r.balanceAfter.toFixed(2),
+      reference_type: r.referenceType,
+      reference_id: r.referenceId,
+      reference_uuid: r.referenceUuid,
+      metadata: r.metadata,
+      created_at: r.createdAt,
+    }));
   }
 }

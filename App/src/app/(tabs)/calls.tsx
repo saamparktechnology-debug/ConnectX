@@ -17,6 +17,7 @@ import {
   ScrollView,
   SectionList,
   StyleSheet,
+  Switch,
   View,
 } from "react-native";
 
@@ -27,7 +28,7 @@ const ALL_FILTERS: {
   label: string;
   icon: keyof typeof Ionicons.glyphMap;
 }[] = [
-  { key: "all", label: "All", icon: "list-outline" },
+  { key: "all", label: "All Calls", icon: "list-outline" },
   { key: "outgoing", label: "Outgoing", icon: "arrow-up-circle-outline" },
   { key: "incoming", label: "Incoming", icon: "arrow-down-circle-outline" },
   { key: "missed", label: "Missed", icon: "close-circle-outline" },
@@ -39,7 +40,6 @@ export default function CallsScreen() {
   const user = useAuthStore((s) => s.user);
   const isFemale = user?.gender === "female";
 
-  // Male users only make outgoing calls, so hide incoming/outgoing direction filters for them
   const visibleFilters = useMemo(
     () =>
       isFemale
@@ -52,6 +52,8 @@ export default function CallsScreen() {
 
   const [filter, setFilter] = useState<Filter>("all");
   const [search, setSearch] = useState("");
+  const [onlineOnly, setOnlineOnly] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [selected, setSelected] = useState<CallHistoryRowType | null>(null);
 
   const {
@@ -62,16 +64,15 @@ export default function CallsScreen() {
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
-  } = useCallHistory(filter, search);
+  } = useCallHistory(filter, search, onlineOnly);
 
   const calls = data?.pages.flatMap((p) => p.calls) ?? [];
-  const total = data?.pages[0]?.total ?? 0;
 
   const sections = useMemo(() => {
     const map = new Map<string, CallHistoryRowType[]>();
     for (const c of calls) {
       const d = new Date(c.startTime);
-      const key = d.toLocaleDateString("en-IN", {
+      const key = d.toLocaleDateString("en-US", {
         month: "short",
         day: "2-digit",
         year: "numeric",
@@ -83,8 +84,9 @@ export default function CallsScreen() {
   }, [calls]);
 
   const emptyCopy = (() => {
+    if (onlineOnly) return "No online peers in recents";
     if (search) return "No matching calls";
-    if (filter === "all") return "No calls yet";
+    if (filter === "all") return "No recent calls yet";
     if (filter === "missed") return "No missed calls";
     if (filter === "starred") return "No starred calls";
     return `No ${filter} calls`;
@@ -97,108 +99,130 @@ export default function CallsScreen() {
   };
 
   return (
-    <Screen>
-      <View style={{ paddingTop: spacing.lg }}>
-        <Text variant="h1">Call History</Text>
-        <Text variant="caption" color="textSecondary" style={{ marginTop: 2 }}>
-          {isFemale ? "Calls you received" : "Your recent calls"}
-          {total > 0 ? ` · ${total} total` : ""}
+    <Screen padded={false}>
+      {/* Clean Header matching reference screenshot */}
+      <View style={styles.header}>
+        <Text
+          style={{
+            fontSize: 22,
+            fontWeight: "800",
+            color: colors.textPrimary,
+            flex: 1,
+          }}
+        >
+          Recents
         </Text>
 
-        <View style={{ marginTop: spacing.md }}>
-          <Input
-            placeholder="Search by name…"
-            value={search}
-            onChangeText={setSearch}
-            autoCapitalize="none"
-            autoCorrect={false}
-            leftSlot={
-              <Ionicons
-                name="search-outline"
-                size={18}
-                color={colors.textMuted}
-              />
-            }
-            rightSlot={
-              search ? (
-                <Pressable onPress={() => setSearch("")} hitSlop={8}>
-                  <Ionicons
-                    name="close-circle"
-                    size={18}
-                    color={colors.textMuted}
-                  />
-                </Pressable>
-              ) : undefined
-            }
+        <View style={styles.headerRight}>
+          <Text
+            style={{
+              fontSize: 14,
+              fontWeight: "700",
+              color: "#4673F6",
+              marginRight: 6,
+            }}
+          >
+            Online
+          </Text>
+          <Switch
+            value={onlineOnly}
+            onValueChange={setOnlineOnly}
+            trackColor={{ false: "#D1D5DB", true: "#BFD1FF" }}
+            thumbColor={onlineOnly ? "#4673F6" : "#FFFFFF"}
           />
+          <Pressable
+            onPress={() => setMenuOpen(true)}
+            hitSlop={10}
+            style={{ marginLeft: 8, padding: 4 }}
+          >
+            <Ionicons
+              name="ellipsis-vertical"
+              size={20}
+              color={colors.textPrimary}
+            />
+          </Pressable>
         </View>
       </View>
 
-      <View style={{ height: 44, marginVertical: spacing.sm }}>
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{
-            gap: spacing.sm,
-            paddingHorizontal: 0,
-            alignItems: "center",
-          }}
-          style={{ flexGrow: 0 }}
-        >
-          {visibleFilters.map((f) => {
-            const active = filter === f.key;
-            return (
-              <Pressable
-                key={f.key}
-                onPress={() => setFilter(f.key)}
+      {/* Active filter indicator pill if search or non-default filter is set */}
+      {(filter !== "all" || search.trim().length > 0) && (
+        <View style={styles.activeFilterRow}>
+          {filter !== "all" ? (
+            <Pressable
+              onPress={() => setFilter("all")}
+              style={[
+                styles.activeChip,
+                { backgroundColor: colors.primarySoft },
+              ]}
+            >
+              <Text
                 style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  height: 36,
-                  paddingHorizontal: spacing.md,
-                  borderRadius: radius.full,
-                  borderWidth: 1,
-                  borderColor: active ? colors.primary : colors.border,
-                  backgroundColor: active ? colors.primary : colors.surface,
+                  fontSize: 12,
+                  fontWeight: "700",
+                  color: colors.primary,
                 }}
               >
-                <Ionicons
-                  name={f.icon}
-                  size={14}
-                  color={active ? "#FFFFFF" : colors.textSecondary}
-                />
-                <Text
-                  variant="caption"
-                  color={active ? "textOnPrimary" : "textSecondary"}
-                  style={{ marginLeft: 4 }}
-                >
-                  {f.label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
-      </View>
+                {visibleFilters.find((f) => f.key === filter)?.label ?? filter}
+              </Text>
+              <Ionicons
+                name="close"
+                size={14}
+                color={colors.primary}
+                style={{ marginLeft: 4 }}
+              />
+            </Pressable>
+          ) : null}
+          {search.trim().length > 0 ? (
+            <Pressable
+              onPress={() => setSearch("")}
+              style={[
+                styles.activeChip,
+                { backgroundColor: colors.primarySoft },
+              ]}
+            >
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: "700",
+                  color: colors.primary,
+                }}
+              >
+                “{search}”
+              </Text>
+              <Ionicons
+                name="close"
+                size={14}
+                color={colors.primary}
+                style={{ marginLeft: 4 }}
+              />
+            </Pressable>
+          ) : null}
+        </View>
+      )}
 
       {isLoading ? (
         <View style={{ paddingTop: spacing["3xl"], alignItems: "center" }}>
           <ActivityIndicator color={colors.primary} />
         </View>
       ) : sections.length === 0 ? (
-        <Card>
-          <Text variant="bodyStrong">{emptyCopy}</Text>
-          <Text
-            variant="caption"
-            color="textSecondary"
-            style={{ marginTop: spacing.xs }}
-          >
-            {filter === "starred"
-              ? "Calls you rate 4 or 5 stars show up here."
-              : isFemale
-                ? "When someone calls you, it will show up here."
-                : "Place your first call from the Discover tab."}
-          </Text>
-        </Card>
+        <View style={{ paddingHorizontal: 16, marginTop: 12 }}>
+          <Card>
+            <Text variant="bodyStrong">{emptyCopy}</Text>
+            <Text
+              variant="caption"
+              color="textSecondary"
+              style={{ marginTop: spacing.xs }}
+            >
+              {onlineOnly
+                ? "Toggle Online off to view all recent calls."
+                : filter === "starred"
+                  ? "Calls you rate 4 or 5 stars show up here."
+                  : isFemale
+                    ? "When someone calls you, it will show up here."
+                    : "Place your first call from the Home or Discover tab."}
+            </Text>
+          </Card>
+        </View>
       ) : (
         <SectionList
           sections={sections}
@@ -215,14 +239,16 @@ export default function CallsScreen() {
           onEndReached={onEndReached}
           onEndReachedThreshold={0.4}
           contentContainerStyle={{ paddingBottom: spacing["3xl"] }}
+          stickySectionHeadersEnabled={false}
           renderSectionHeader={({ section: { title } }) => (
             <Text
               style={{
                 fontSize: 14,
                 fontWeight: "700",
                 color: colors.textSecondary,
-                paddingTop: 16,
-                paddingBottom: 8,
+                paddingHorizontal: 18,
+                paddingTop: 12,
+                paddingBottom: 10,
               }}
             >
               {title}
@@ -248,6 +274,131 @@ export default function CallsScreen() {
         />
       )}
 
+      {/* Overflow Menu Modal (Filter + Search) */}
+      <Modal
+        visible={menuOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setMenuOpen(false)}
+      >
+        <Pressable
+          style={[styles.backdrop, { backgroundColor: colors.overlay }]}
+          onPress={() => setMenuOpen(false)}
+        >
+          <Pressable
+            style={[
+              styles.sheet,
+              {
+                backgroundColor: colors.surface,
+                borderTopLeftRadius: radius["2xl"],
+                borderTopRightRadius: radius["2xl"],
+                paddingHorizontal: spacing.lg,
+                paddingTop: spacing.lg,
+                paddingBottom: spacing["2xl"],
+              },
+            ]}
+            onPress={() => {}}
+          >
+            <View
+              style={[styles.handle, { backgroundColor: colors.borderStrong }]}
+            />
+            <Text
+              variant="h3"
+              style={{ marginTop: spacing.md, marginBottom: spacing.md }}
+            >
+              Filter & Search Recents
+            </Text>
+
+            <Input
+              placeholder="Search by name…"
+              value={search}
+              onChangeText={setSearch}
+              autoCapitalize="none"
+              autoCorrect={false}
+              leftSlot={
+                <Ionicons
+                  name="search-outline"
+                  size={18}
+                  color={colors.textMuted}
+                />
+              }
+              rightSlot={
+                search ? (
+                  <Pressable onPress={() => setSearch("")} hitSlop={8}>
+                    <Ionicons
+                      name="close-circle"
+                      size={18}
+                      color={colors.textMuted}
+                    />
+                  </Pressable>
+                ) : undefined
+              }
+            />
+
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                gap: 8,
+                marginTop: spacing.md,
+              }}
+            >
+              {visibleFilters.map((f) => {
+                const active = filter === f.key;
+                return (
+                  <Pressable
+                    key={f.key}
+                    onPress={() => {
+                      setFilter(f.key);
+                      setMenuOpen(false);
+                    }}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      height: 38,
+                      paddingHorizontal: 14,
+                      borderRadius: radius.full,
+                      borderWidth: 1,
+                      borderColor: active ? colors.primary : colors.border,
+                      backgroundColor: active
+                        ? colors.primary
+                        : colors.surfaceRaised,
+                    }}
+                  >
+                    <Ionicons
+                      name={f.icon}
+                      size={15}
+                      color={active ? "#FFFFFF" : colors.textSecondary}
+                    />
+                    <Text
+                      variant="caption"
+                      color={active ? "textOnPrimary" : "textSecondary"}
+                      style={{ marginLeft: 6 }}
+                    >
+                      {f.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <Pressable
+              onPress={() => setMenuOpen(false)}
+              style={{
+                marginTop: spacing.lg,
+                paddingVertical: spacing.md,
+                alignItems: "center",
+              }}
+            >
+              <Text variant="bodyStrong" color="primary">
+                Done
+              </Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      {/* Call Details Bottom Sheet */}
       <Modal
         visible={!!selected}
         transparent
@@ -347,6 +498,31 @@ function DetailRow({ label, value }: { label: string; value: string }) {
 }
 
 const styles = StyleSheet.create({
+  header: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 18,
+    paddingTop: 10,
+    paddingBottom: 10,
+  },
+  headerRight: {
+    flexDirection: "row",
+    alignItems: "center",
+  },
+  activeFilterRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+    paddingHorizontal: 18,
+    paddingBottom: 6,
+  },
+  activeChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
   backdrop: { flex: 1, justifyContent: "flex-end" },
   sheet: { maxHeight: "80%", minHeight: 200 },
   handle: { width: 40, height: 4, borderRadius: 2, alignSelf: "center" },

@@ -23,6 +23,7 @@ export type StoredUser = {
   primaryLanguage?: string | null;
   termsAcceptedAt?: string | null;
   channelsAcknowledgedAt?: string | null;
+  createdAt?: string | null;
 };
 
 const storage = {

@@ -1,106 +1,273 @@
 "use client";
 
-import React, { useState } from "react";
-import { PhoneCall, RefreshCw, AlertCircle, Search } from "lucide-react";
-import { useCalls } from "../hooks/use-calls";
-import { CallsTable } from "./calls-table";
-import { CallInspectModal } from "./call-inspect-modal";
-import { AdminCallHistoryRecord } from "../types/type";
+import { useState, useCallback } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { PhoneCall, Clock, TrendingUp, Activity } from "lucide-react";
+import { apiClient } from "@/lib/api";
+import { StatsGrid } from "@/components/common/StatsGrid";
+import { TableFilterBar } from "@/components/common/TableFilterBar";
+import { PaginationBar } from "@/components/common/PaginationBar";
+
+interface AdminCallRow {
+  id: number;
+  uuid: string;
+  caller_nickname: string;
+  caller_phone: string;
+  receiver_nickname: string;
+  receiver_phone: string;
+  start_time: string;
+  end_time: string;
+  duration_seconds: number;
+  billed_minutes: number;
+  amount_deducted: string;
+  amount_earned: string;
+  platform_margin: string;
+  status: string;
+}
+
+interface CallsResponse {
+  calls: AdminCallRow[];
+  total: number;
+  limit: number;
+  offset: number;
+  stats: {
+    totalCalls: number;
+    activeLiveCalls: number;
+    totalBilledMinutes: number;
+    totalCallerDeducted: string;
+    totalCompanionEarned: string;
+    totalPlatformMargin: string;
+  };
+}
+
+function fmtDuration(sec: number) {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}m ${s}s`;
+}
 
 export function CallsView() {
   const [search, setSearch] = useState("");
-  const [page, setPage] = useState(1);
-  const [selectedCall, setSelectedCall] =
-    useState<AdminCallHistoryRecord | null>(null);
+  const [status, setStatus] = useState("all");
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  const [limit, setLimit] = useState(20);
+  const [offset, setOffset] = useState(0);
 
-  const { calls, total, activeCount, isLoading, isError, refetch } = useCalls(
-    search,
-    page,
-    20,
-  );
+  const { data, isLoading, isError } = useQuery<CallsResponse>({
+    queryKey: ["admin", "calls", search, status, fromDate, toDate, limit, offset],
+    queryFn: async () => {
+      const res = await apiClient.get<{
+        success: boolean;
+        data: CallsResponse;
+      }>("/admin/calls", {
+        params: {
+          search: search || undefined,
+          status: status !== "all" ? status : undefined,
+          fromDate: fromDate || undefined,
+          toDate: toDate || undefined,
+          limit,
+          offset,
+        },
+      });
+      return res.data.data;
+    },
+  });
+
+  const handleReset = useCallback(() => {
+    setSearch("");
+    setStatus("all");
+    setFromDate("");
+    setToDate("");
+    setOffset(0);
+  }, []);
+
+  const stats = data?.stats;
+  const calls = data?.calls ?? [];
+  const total = data?.total ?? 0;
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border pb-5">
+    <div className="space-y-5">
+      <div className="border-b border-border pb-4 flex items-center justify-between">
         <div>
-          <div className="flex items-center gap-2">
-            <PhoneCall className="h-5 w-5 text-primary" />
-            <h1 className="text-xl font-bold tracking-tight text-foreground">
-              Call Sessions & Telephony Ledger
-            </h1>
-          </div>
+          <h1 className="text-xl font-bold tracking-tight text-foreground">
+            Call Sessions &amp; Billing
+          </h1>
           <p className="mt-1 text-xs text-muted-foreground">
-            Auditing ZEGOCLOUD room sessions, sub-minute ceiling billing
-            (₹3.00/min), and 50% platform margins.
+            Inspect finalized voice calls, billed minutes, companion payouts,
+            and platform margin.
           </p>
         </div>
-
-        <div className="flex items-center gap-3">
-          {/* Active Calls Live Pill */}
-          <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/20 bg-emerald-500/10 text-emerald-500 text-xs font-mono font-semibold">
-            <span className="relative flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
-            </span>
-            <span>{activeCount} Active Ongoing</span>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => refetch()}
-            disabled={isLoading}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card text-xs font-medium text-foreground hover:bg-accent active:scale-95 transition-all self-start sm:self-auto disabled:opacity-50"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${isLoading ? "animate-spin" : ""}`}
-            />{" "}
-            Refresh
-          </button>
-        </div>
+        <span className="px-3 py-1 rounded-lg border border-emerald-500/20 bg-emerald-500/10 text-emerald-500 text-xs font-mono font-semibold">
+          {stats?.activeLiveCalls ?? 0} Live Calls
+        </span>
       </div>
 
-      {/* Search Input */}
-      <div className="flex justify-end">
-        <div className="relative w-full sm:w-64">
-          <Search className="absolute left-3 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setPage(1);
+      <StatsGrid
+        isLoading={isLoading}
+        items={[
+          {
+            label: "Matching Calls",
+            value: (stats?.totalCalls ?? 0).toLocaleString("en-IN"),
+            sublabel: `${stats?.activeLiveCalls ?? 0} live sessions right now`,
+            icon: <PhoneCall className="h-4 w-4" />,
+          },
+          {
+            label: "Billed Minutes",
+            value: `${(stats?.totalBilledMinutes ?? 0).toLocaleString("en-IN")} min`,
+            sublabel: "Across filtered calls",
+            tone: "sky",
+            icon: <Clock className="h-4 w-4 text-sky-500" />,
+          },
+          {
+            label: "Caller Billed / Earned",
+            value: `₹${parseFloat(stats?.totalCallerDeducted || "0").toFixed(2)}`,
+            sublabel: `Companions earned ₹${parseFloat(stats?.totalCompanionEarned || "0").toFixed(2)}`,
+            tone: "emerald",
+            icon: <Activity className="h-4 w-4 text-emerald-500" />,
+          },
+          {
+            label: "Platform Margin",
+            value: `₹${parseFloat(stats?.totalPlatformMargin || "0").toFixed(2)}`,
+            sublabel: "Net retained revenue",
+            tone: "primary",
+            icon: <TrendingUp className="h-4 w-4 text-primary" />,
+          },
+        ]}
+      />
+
+      <TableFilterBar
+        search={search}
+        onSearchChange={(val) => {
+          setSearch(val);
+          setOffset(0);
+        }}
+        searchPlaceholder="Search caller, companion, phone, or call UUID..."
+        selects={[
+          {
+            label: "Status",
+            value: status,
+            onChange: (val) => {
+              setStatus(val);
+              setOffset(0);
+            },
+            options: [
+              { value: "all", label: "All Statuses" },
+              { value: "finalized", label: "Finalized" },
+              { value: "refunded", label: "Refunded" },
+              { value: "disputed", label: "Disputed" },
+            ],
+          },
+        ]}
+        fromDate={fromDate}
+        toDate={toDate}
+        onFromDateChange={(val) => {
+          setFromDate(val);
+          setOffset(0);
+        }}
+        onToDateChange={(val) => {
+          setToDate(val);
+          setOffset(0);
+        }}
+        onReset={handleReset}
+      />
+
+      <div className="rounded-xl border border-border bg-card overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs text-left">
+            <thead className="bg-muted/40 text-[11px] uppercase tracking-wider text-muted-foreground border-b border-border">
+              <tr>
+                <th className="px-4 py-3">Caller</th>
+                <th className="px-4 py-3">Companion</th>
+                <th className="px-4 py-3">Duration</th>
+                <th className="px-4 py-3 text-right">Billed (₹)</th>
+                <th className="px-4 py-3 text-right">Earned (₹)</th>
+                <th className="px-4 py-3 text-right">Margin (₹)</th>
+                <th className="px-4 py-3">Status</th>
+                <th className="px-4 py-3">Started</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border">
+              {isLoading ? (
+                <tr>
+                  <td colSpan={8} className="px-4 py-8 text-center text-muted-foreground">
+                    Loading calls...
+                  </td>
+                </tr>
+              ) : isError ? (
+                <tr>
+                  <td colSpan={8} className="px-4 py-8 text-center text-rose-500">
+                    Failed to load call sessions.
+                  </td>
+                </tr>
+              ) : calls.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="px-4 py-8 text-center text-muted-foreground">
+                    No calls match the current filters.
+                  </td>
+                </tr>
+              ) : (
+                calls.map((c) => (
+                  <tr key={c.id} className="hover:bg-muted/20">
+                    <td className="px-4 py-3">
+                      <div className="font-semibold text-foreground">
+                        {c.caller_nickname}
+                      </div>
+                      <div className="text-[11px] font-mono text-muted-foreground">
+                        {c.caller_phone}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="font-semibold text-foreground">
+                        {c.receiver_nickname}
+                      </div>
+                      <div className="text-[11px] font-mono text-muted-foreground">
+                        {c.receiver_phone}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3 font-mono">
+                      <div>{fmtDuration(c.duration_seconds)}</div>
+                      <div className="text-[10px] text-muted-foreground">
+                        {c.billed_minutes} billed min
+                      </div>
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono">
+                      ₹{parseFloat(c.amount_deducted).toFixed(2)}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono text-emerald-500">
+                      ₹{parseFloat(c.amount_earned).toFixed(2)}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono font-semibold text-primary">
+                      ₹{parseFloat(c.platform_margin).toFixed(2)}
+                    </td>
+                    <td className="px-4 py-3">
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-500 capitalize">
+                        {c.status}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 font-mono text-muted-foreground whitespace-nowrap">
+                      {new Date(c.start_time).toLocaleString("en-IN")}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="px-4 pb-3">
+          <PaginationBar
+            total={total}
+            limit={limit}
+            offset={offset}
+            onPageChange={setOffset}
+            onLimitChange={(next) => {
+              setLimit(next);
+              setOffset(0);
             }}
-            placeholder="Search room, UUID, or phone..."
-            className="w-full rounded-lg border border-input bg-background pl-8 pr-3 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
           />
         </div>
       </div>
-
-      {/* Renderers */}
-      {isLoading ? (
-        <div className="rounded-xl border border-border bg-card p-12 text-center text-xs text-muted-foreground">
-          Fetching call records and ledger entries...
-        </div>
-      ) : isError ? (
-        <div className="rounded-xl border border-rose-500/20 bg-rose-500/10 p-6 text-xs text-rose-500 flex items-center gap-3">
-          <AlertCircle className="h-5 w-5 shrink-0" />
-          <div>
-            <span className="font-semibold block">
-              Failed to load telephony ledger
-            </span>
-            Ensure your backend is running with `calls_history` table populated.
-          </div>
-        </div>
-      ) : (
-        <CallsTable calls={calls} onSelect={(c) => setSelectedCall(c)} />
-      )}
-
-      {/* Inspect Modal */}
-      <CallInspectModal
-        call={selectedCall}
-        onClose={() => setSelectedCall(null)}
-      />
     </div>
   );
 }
