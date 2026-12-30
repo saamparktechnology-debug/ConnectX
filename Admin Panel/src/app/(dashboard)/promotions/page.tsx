@@ -2,7 +2,7 @@ import { Metadata } from "next";
 import { PromotionsView } from "@/module/promotions";
 
 export const metadata: Metadata = {
-  title: "Promotions & Bonuses | Connect24x Admin",
+  title: "Promotions & Bonuses | ConnectX24 Admin",
   description:
     "Configure campaign incentives and audit promotional float allocations.",
 };

@@ -51,7 +51,7 @@ export function Header() {
             {getBreadcrumbTitle(pathname)}
           </h2>
           <span className="text-[11px] font-mono text-muted-foreground">
-            Connect24x / {pathname.replace("/", "") || "dashboard"}
+            ConnectX24 / {pathname.replace("/", "") || "dashboard"}
           </span>
         </div>
       </div>

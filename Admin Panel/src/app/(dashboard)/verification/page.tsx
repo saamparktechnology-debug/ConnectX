@@ -2,7 +2,7 @@ import { Metadata } from "next";
 import { VerificationView } from "@/module/verification";
 
 export const metadata: Metadata = {
-  title: "Voice KYC Queue | Connect24x Admin",
+  title: "Voice KYC Queue | ConnectX24 Admin",
   description:
     "Review and approve female companion voice samples and KYC compliance.",
 };

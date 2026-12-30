@@ -10,6 +10,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { useMutation } from "@tanstack/react-query";
 import { useRouter } from "expo-router";
 import { Modal, Pressable, StyleSheet, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 type Props = {
   companion: DiscoverableFemale | null;
@@ -20,6 +21,7 @@ type Props = {
 export function CompanionDetailSheet({ companion, visible, onClose }: Props) {
   const router = useRouter();
   const { colors, spacing, radius } = useTheme();
+  const insets = useSafeAreaInsets();
   const startOutgoing = useCallStore((s) => s.startOutgoing);
 
   const initiate = useMutation({
@@ -55,6 +57,8 @@ export function CompanionDetailSheet({ companion, visible, onClose }: Props) {
     <Modal
       visible={visible}
       transparent
+      statusBarTranslucent
+      navigationBarTranslucent
       animationType="slide"
       onRequestClose={onClose}
     >
@@ -71,7 +75,7 @@ export function CompanionDetailSheet({ companion, visible, onClose }: Props) {
               borderTopRightRadius: radius["2xl"],
               paddingHorizontal: spacing.lg,
               paddingTop: spacing.lg,
-              paddingBottom: spacing["2xl"],
+              paddingBottom: Math.max(insets.bottom + spacing.md, spacing["2xl"]),
             },
           ]}
           onPress={() => {}}

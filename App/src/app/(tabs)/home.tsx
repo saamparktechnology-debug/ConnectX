@@ -102,7 +102,7 @@ function MaleHome() {
         roomId: data.roomId,
         peerNickname: "Connecting…",
         peerUuid: "random",
-        peerAvatarUrl: null,
+        peerAvatarUrl: user?.avatarUrl ?? null,
         token: data.callerToken,
       });
       router.push({
@@ -123,7 +123,7 @@ function MaleHome() {
       {/* Top bar */}
       <View style={styles.topBar}>
         <Text style={{ fontSize: 26, fontWeight: "800", fontStyle: "italic" }}>
-          ConnectX
+          ConnectX24
         </Text>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -563,7 +563,7 @@ function FemaleHome() {
       {/* Top bar */}
       <View style={styles.topBar}>
         <Text style={{ fontSize: 26, fontWeight: "800", fontStyle: "italic" }}>
-          ConnectX
+          ConnectX24
         </Text>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -790,7 +790,7 @@ function FemaleHome() {
                   marginTop: 12,
                 }}
               >
-                ConnectX Safety 🛡
+                ConnectX24 Safety 🛡
               </Text>
             </LinearGradient>
 

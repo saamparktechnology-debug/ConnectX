@@ -1,20 +1,26 @@
 {
   "expo": {
-    "name": "ConnectX",
+    "name": "ConnectX24",
     "slug": "ConnectX",
     "version": "1.0.0",
     "orientation": "portrait",
     "scheme": "connectx",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
-    "assetBundlePatterns": ["**/*"],
+    "assetBundlePatterns": [
+      "**/*"
+    ],
     "ios": {
       "icon": "./assets/icon.png",
       "supportsTablet": false,
       "bundleIdentifier": "com.connectx.com",
       "infoPlist": {
-        "NSMicrophoneUsageDescription": "ConnectX needs microphone access for voice calls and voice verification.",
-        "UIBackgroundModes": ["audio", "voip", "remote-notification"],
+        "NSMicrophoneUsageDescription": "ConnectX24 needs microphone access for voice calls and voice verification.",
+        "UIBackgroundModes": [
+          "audio",
+          "voip",
+          "remote-notification"
+        ],
         "LSApplicationQueriesSchemes": [
           "upi",
           "phonepe",
@@ -76,7 +82,9 @@
       [
         "expo-notifications",
         {
-          "sounds": ["./assets/ringtone.wav"]
+          "sounds": [
+            "./assets/ringtone.wav"
+          ]
         }
       ],
       "expo-audio",

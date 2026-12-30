@@ -47,8 +47,8 @@ export class RechargesService {
     const checkoutParams = {
       txnid: recharge.uuid,
       amount: totalAmount.toFixed(2),
-      productinfo: `ConnectX Wallet Recharge (${baseAmount.toFixed(2)} INR)`,
-      firstname: user.nickname || "ConnectX User",
+      productinfo: `ConnectX24 Wallet Recharge (${baseAmount.toFixed(2)} INR)`,
+      firstname: user.nickname || "ConnectX24 User",
       email: `${user.publicId || user.id}@connectx.app`,
       phone: user.phone,
       surl: callbackUrl,

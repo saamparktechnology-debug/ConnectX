@@ -2,7 +2,7 @@ import { Metadata } from "next";
 import { AuditLogsView } from "@/module/audit-logs";
 
 export const metadata: Metadata = {
-  title: "Admin Audit Logs | Connect24x Admin",
+  title: "Admin Audit Logs | ConnectX24 Admin",
   description:
     "Tamper-evident logs of all administrative mutations and approvals.",
 };

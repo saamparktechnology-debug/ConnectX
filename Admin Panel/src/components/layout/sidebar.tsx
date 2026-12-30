@@ -69,7 +69,7 @@ export function Sidebar() {
           </div>
           {!isSidebarCollapsed && (
             <span className="text-sm font-bold tracking-tight whitespace-nowrap">
-              Connect<span className="text-primary">24x</span>
+              Connect<span className="text-primary">X24</span>
             </span>
           )}
         </Link>

@@ -38,7 +38,7 @@ export default function ProfileScreen() {
   const handleShare = async () => {
     try {
       await Share.share({
-        message: "Join me on ConnectX for instant, safe voice conversations!",
+        message: "Join me on ConnectX24 for instant, safe voice conversations!",
       });
     } catch {
       /* user cancelled */
@@ -46,7 +46,7 @@ export default function ProfileScreen() {
   };
 
   const handleContactUs = async () => {
-    const mailto = "mailto:support@connect24x.com?subject=ConnectX%20Support";
+    const mailto = "mailto:support@connect24x.com?subject=ConnectX24%20Support";
     const canOpen = await Linking.canOpenURL(mailto);
     if (canOpen) {
       await Linking.openURL(mailto);
@@ -56,7 +56,7 @@ export default function ProfileScreen() {
   };
 
   const handleRateUs = () => {
-    showToast("Thank you for supporting ConnectX!", "success");
+    showToast("Thank you for supporting ConnectX24!", "success");
   };
 
   return (
@@ -266,7 +266,7 @@ export default function ProfileScreen() {
         />
         <MenuRow
           icon="star"
-          label="Love ConnectX? Rate us"
+          label="Love ConnectX24? Rate us"
           iconColor="#F59E0B"
           onPress={handleRateUs}
         />

@@ -2,7 +2,7 @@ import { Metadata } from "next";
 import { RechargesView } from "@/module/recharges";
 
 export const metadata: Metadata = {
-  title: "PayU Recharges Ledger | Connect24x Admin",
+  title: "PayU Recharges Ledger | ConnectX24 Admin",
   description:
     "Audit gateway payment attempts, verify SHA-512 signatures, and reconcile dropped webhook orders.",
 };

@@ -36,6 +36,10 @@ export const ERROR_MESSAGES: Record<string, string> = {
   RATE_LIMIT_EXCEEDED: "Too many requests. Please slow down.",
   VALIDATION_ERROR: "Please check the form and try again.",
   UNAUTHORIZED: "Please log in again.",
+  LINE_BUSY: "You or this companion is currently on another call. Please try again.",
+  CALLER_BUSY: "Your previous call is still ending. Please wait a moment and try again.",
+  COMPANION_OFFLINE: "This companion is currently offline or unavailable.",
+  NO_COMPANIONS_AVAILABLE: "No companions are currently online. Please try again shortly.",
   INTERNAL_SERVER_ERROR: "Something went wrong. Please try again.",
 };
 

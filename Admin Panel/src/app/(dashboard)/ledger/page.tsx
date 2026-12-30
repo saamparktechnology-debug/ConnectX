@@ -2,7 +2,7 @@ import { Metadata } from "next";
 import { LedgerView } from "@/module/ledger";
 
 export const metadata: Metadata = {
-  title: "Financial Ledger | Connect24x Admin",
+  title: "Financial Ledger | ConnectX24 Admin",
   description:
     "Double-entry accounting journal and manual wallet balance adjustments.",
 };

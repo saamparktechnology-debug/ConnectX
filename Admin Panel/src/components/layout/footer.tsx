@@ -7,7 +7,7 @@ export function Footer() {
     <footer className="border-t border-border bg-card/40 px-6 py-4 text-xs text-muted-foreground">
       <div className="flex flex-col sm:flex-row items-center justify-between gap-2 max-w-7xl mx-auto">
         <p className="font-mono text-[11px]">
-          Connect24x Enterprise Console © {new Date().getFullYear()} • Remote
+          ConnectX24 Enterprise Console © {new Date().getFullYear()} • Remote
           MySQL 8 (Hostinger)
         </p>
         <div className="flex items-center gap-4 text-[11px]">

@@ -27,12 +27,12 @@ async function bootstrap() {
         nodeEnv: env.NODE_ENV,
         devStaticOtp: env.NODE_ENV !== "production",
       },
-      `ConnectX Backend (Prisma) listening on http://0.0.0.0:${env.PORT}`,
+      `ConnectX24 Backend (Prisma) listening on http://0.0.0.0:${env.PORT}`,
     );
   });
 
   const shutdown = async (signal: string) => {
-    logger.info({ signal }, "Shutting down ConnectX Backend gracefully...");
+    logger.info({ signal }, "Shutting down ConnectX24 Backend gracefully...");
     stopCallSweeperJob();
     stopTargetsAwardJob();
     httpServer.close(async () => {
@@ -46,6 +46,6 @@ async function bootstrap() {
 }
 
 bootstrap().catch((err) => {
-  logger.fatal({ err }, "Failed to start ConnectX Backend");
+  logger.fatal({ err }, "Failed to start ConnectX24 Backend");
   process.exit(1);
 });

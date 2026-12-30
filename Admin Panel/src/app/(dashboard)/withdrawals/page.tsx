@@ -2,7 +2,7 @@ import { Metadata } from "next";
 import { WithdrawalsView } from "@/module/withdrawals";
 
 export const metadata: Metadata = {
-  title: "UPI Withdrawals | Connect24x Admin",
+  title: "UPI Withdrawals | ConnectX24 Admin",
   description:
     "Triage and settle female companion UPI withdrawal payout requests.",
 };

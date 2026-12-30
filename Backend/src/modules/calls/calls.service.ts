@@ -52,6 +52,19 @@ export class CallsService {
       );
     }
 
+    // Auto-close any expired ringing/initiated sessions so stale rows don't block new calls
+    await prisma.callSession.updateMany({
+      where: {
+        status: { in: ["initiated", "ringing"] },
+        expiresAt: { lte: new Date() },
+      },
+      data: {
+        status: "missed",
+        endedAt: new Date(),
+        endReason: "ring_timeout",
+      },
+    });
+
     const busyCall = await prisma.callSession.findFirst({
       where: {
         status: { in: ["initiated", "ringing", "accepted"] },
@@ -104,7 +117,7 @@ export class CallsService {
 
     PushService.sendToUser(receiver.id, {
       title: "Incoming Voice Call",
-      body: `${caller.nickname} is calling you on ConnectX`,
+      body: `${caller.nickname} is calling you on ConnectX24`,
       data: {
         type: "incoming_call",
         callUuid: session.uuid,
@@ -116,12 +129,18 @@ export class CallsService {
     }).catch(() => {});
 
     return {
+      sessionUuid: session.uuid,
       callUuid: session.uuid,
       roomId: session.roomId,
       status: session.status,
       expiresAt: session.expiresAt,
+      timeoutSeconds: Math.round(RING_TIMEOUT_MS / 1000),
+      callerToken,
       zegoAppId: env.ZEGO_APP_ID,
       zegoToken: callerToken,
+      receiverUuid: receiver.uuid,
+      receiverNickname: receiver.nickname,
+      receiverAvatarUrl: receiver.avatarUrl,
       receiver: {
         id: receiver.id,
         uuid: receiver.uuid,
@@ -143,6 +162,18 @@ export class CallsService {
         `Minimum balance of ₹${MIN_CALL_BALANCE.toFixed(2)} is required to start a call.`,
       );
     }
+
+    await prisma.callSession.updateMany({
+      where: {
+        status: { in: ["initiated", "ringing"] },
+        expiresAt: { lte: new Date() },
+      },
+      data: {
+        status: "missed",
+        endedAt: new Date(),
+        endReason: "ring_timeout",
+      },
+    });
 
     const callerBusy = await prisma.callSession.findFirst({
       where: {
@@ -243,10 +274,13 @@ export class CallsService {
     }
 
     return {
+      sessionUuid: session.uuid,
       callUuid: session.uuid,
       roomId: session.roomId,
       status: session.status,
       expiresAt: session.expiresAt,
+      timeoutSeconds: Math.round(RING_TIMEOUT_MS / 1000),
+      callerToken,
       zegoAppId: env.ZEGO_APP_ID,
       zegoToken: callerToken,
       broadcastCount: candidates.length,

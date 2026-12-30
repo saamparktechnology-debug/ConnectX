@@ -2,7 +2,7 @@ import { Metadata } from "next";
 import { GenderUsersView } from "@/module/users/GenderUsersView";
 
 export const metadata: Metadata = {
-  title: "Female Users | Connect24x Admin",
+  title: "Female Users | ConnectX24 Admin",
   description: "Manage female companions, verification statuses, and earnings.",
 };
 

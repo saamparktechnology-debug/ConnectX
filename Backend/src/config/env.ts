@@ -52,7 +52,7 @@ const envSchema = z.object({
     .default("mock"),
   STARTMESSAGING_API_KEY: z.string().optional(),
   STARTMESSAGING_TEMPLATE_ID: z.string().optional(),
-  STARTMESSAGING_APP_NAME: z.string().default("ConnectX"),
+  STARTMESSAGING_APP_NAME: z.string().default("ConnectX24"),
   STARTMESSAGING_OTP_EXPIRY_MINUTES: z
     .string()
     .default("5")

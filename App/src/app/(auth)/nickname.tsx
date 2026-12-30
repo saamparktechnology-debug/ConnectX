@@ -59,7 +59,7 @@ export default function NicknameScreen() {
             color="textSecondary"
             style={{ marginTop: spacing.sm }}
           >
-            This is how you'll appear on ConnectX.
+            This is how you'll appear on ConnectX24.
           </Text>
         </View>
 
@@ -80,7 +80,7 @@ export default function NicknameScreen() {
             value={birthYear}
             onChangeText={(t) => setBirthYear(t.replace(/\D/g, ""))}
             placeholder="1998"
-            hint="You must be 18+ to use ConnectX."
+            hint="You must be 18+ to use ConnectX24."
           />
         ) : null}
 

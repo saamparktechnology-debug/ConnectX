@@ -194,7 +194,7 @@ function BootGate() {
         }}
       />
       {isNavReady && <NavigationRuntimeBridge />}
-      <LoadingOverlay visible={status === "boot"} message="Loading ConnectX…" />
+      <LoadingOverlay visible={status === "boot"} message="Loading ConnectX24…" />
     </>
   );
 }
