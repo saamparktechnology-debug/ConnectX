@@ -28,7 +28,7 @@ import {
   View,
 } from "react-native";
 
-const FALLBACK_PACK_AMOUNTS = [50, 100, 200, 500];
+const FALLBACK_PACK_AMOUNTS = [100, 200, 500, 1000];
 
 function uuidv4(): string {
   try {
@@ -159,7 +159,7 @@ export function WalletRechargeView({ showBack = false }: Props) {
 
   const isValidAmount =
     selectedAmount !== null &&
-    selectedAmount >= 10 &&
+    selectedAmount >= 100 &&
     selectedAmount <= 50000;
 
   return (
@@ -514,7 +514,7 @@ export function WalletRechargeView({ showBack = false }: Props) {
                 marginBottom: 8,
               }}
             >
-              Or enter custom amount (₹10 – ₹50,000)
+              Or enter custom amount (₹100 – ₹50,000)
             </Text>
             <View style={styles.customInputRow}>
               <Text

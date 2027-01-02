@@ -4,7 +4,7 @@ import { Card, Input, Text } from "@/ui";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 
-const QUICK_AMOUNTS = [50, 100, 200, 500, 1000];
+const QUICK_AMOUNTS = [100, 200, 500, 1000];
 
 type Props = {
   value: number | null;
@@ -23,7 +23,7 @@ export function AmountPicker({ value, onChange }: Props) {
   const handleCustom = (txt: string) => {
     setCustom(txt.replace(/\D/g, ""));
     const n = parseInt(txt.replace(/\D/g, ""), 10);
-    onChange(Number.isFinite(n) && n >= 10 ? n : null);
+    onChange(Number.isFinite(n) && n >= 100 ? n : null);
   };
 
   return (
@@ -75,7 +75,7 @@ export function AmountPicker({ value, onChange }: Props) {
         keyboardType="number-pad"
         value={custom}
         onChangeText={handleCustom}
-        placeholder="₹ 10 – ₹ 50,000"
+        placeholder="₹ 100 – ₹ 50,000"
         leftSlot={
           <Text variant="bodyStrong" color="textSecondary">
             ₹

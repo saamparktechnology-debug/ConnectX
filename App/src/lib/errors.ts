@@ -20,7 +20,7 @@ export const ERROR_MESSAGES: Record<string, string> = {
   SESSION_NOT_FOUND: "This call is no longer available.",
   CALL_NOT_RINGING: "This call can no longer be accepted or rejected.",
   CALL_NOT_ACCEPTED: "Room tokens are issued only after a call is accepted.",
-  INVALID_RECHARGE_LIMITS: "Enter an amount between ₹10 and ₹50,000.",
+  INVALID_RECHARGE_LIMITS: "Enter an amount between ₹100 and ₹50,000.",
   MINIMUM_WITHDRAWAL_LIMIT: "Minimum withdrawal is ₹100.",
   INSUFFICIENT_FUNDS: "Not enough balance for this withdrawal.",
   COMPANION_ONLY: "Only companion accounts can withdraw.",
